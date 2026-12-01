@@ -192,3 +192,65 @@ Multiple versions can be listed:
 The old manual `mod.json` format is still supported.
 
 Developers can move to either `provider: "github"` or `provider: "url"` when they are ready.
+
+## Advanced `mod.json` controls and fallbacks
+
+For `github` and `url` providers, `mods/<id>/mod.json` can also define hub-level fallbacks or overrides without breaking upstream manifests:
+
+- `override_mode`: `"fallback"` (default, fills missing fields) or `"override"` (`mod.json` values replace upstream `levimod.json` values).
+- `info` / `overrides`: override or supply `name`, `author`, `summary`, `description`, `icon_url`, `homepage_url`, `tags`, `license`, `screenshots`, `links`, `architectures`, `dependencies`, or `min_launcher_version`.
+- `release_assets`: override or supply `include`, `exclude`, `labels`, and `abis` mappings.
+- `fallback_refs`: ordered branch/ref list (e.g. `["main", "master"]`) checked when a release tag lacks `levimod.json`.
+- `manifest_mode` (`github` provider):
+  - `"tag_then_fallback"` (default): fetch `levimod.json` at the release tag, falling back to `fallback_refs` on the newest release.
+  - `"branch_only"`: fetch `levimod.json` once from `fallback_refs` and apply its metadata to all matching releases.
+  - `"mod_json_only"`: generate releases directly from GitHub Releases using `mod.json` (`info`, `minecraft_versions`, `release_assets`) with no `levimod.json` needed.
+- `deprecated` (`true`), `deprecation_reason`, `replaced_by`, and `maintainers`: mark migrated mods or record hub maintainers.
+
+Example GitHub override / tagless configuration:
+
+```json
+{
+  "id": "your-mod-id",
+  "provider": "github",
+  "repository": "you/your-mod",
+  "manifest_mode": "branch_only",
+  "fallback_refs": ["main", "master"],
+  "override_mode": "override",
+  "info": {
+    "summary": "Custom summary shown in the hub.",
+    "icon_url": "https://example.com/custom-icon.webp",
+    "license": "MIT"
+  },
+  "release_assets": {
+    "abis": {
+      "libYourMod-arm64.so": "arm64-v8a"
+    }
+  }
+}
+```
+
+## Extended `levimod.json` and `catalog.json` fields
+
+`catalog.json` keeps `schema_version: 2` and all existing fields intact so older LeviLauncher builds continue working unchanged. New fields are strictly additive and ignored by older launchers:
+
+- Top-level: `generated_at` (plus minified JSON formatting for smaller downloads).
+- Per mod (`info` in `levimod.json` or `mod.json`): `license`, `screenshots`, `links` (`source_url`, `issues_url`, `discord_url`, `donate_url`, `wiki_url`), `architectures`, `dependencies`, `min_launcher_version`, `deprecated`, `deprecation_reason`, `replaced_by`, `latest_version`, and `updated_at`.
+- Per release / asset: `prerelease`, `architectures`, `min_launcher_version`, and `abi` (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`, `universal`).
+- Inline `releases[]` for `url` provider: `levimod.json` may include a `releases` array directly so `url` mods can publish release history in a single manifest file instead of maintaining separate snapshot URLs.
+
+## Icons and validation
+
+- Supported icon formats: **PNG**, **JPEG**, **JPEG XL**, **AVIF**, and **WebP** (via `icon_url`, `info.icon`, or local `mods/<id>/icon.<ext>`). PNG or WebP is recommended for widest compatibility on older Android devices.
+- Recommended size: square `64×64` to `512×512` and under `256 KiB` (hard PR limits: `32×32` to `1024×1024`, max `1 MiB`).
+- Pull requests run offline schema validation (`schemas/mod.schema.json` and `schemas/levimod.schema.json`), diff-only live checks on changed mods, container/polyglot checks, and ClamAV virus scanning on icons.
+- The catalog publish workflow rechecks external feeds every **24 hours** and skips GitHub Pages deployment when the catalog has not changed.
+
+Local validation commands:
+
+```bash
+python scripts/schema_validator.py
+python scripts/build_catalog.py --check-only --mods your-mod-id --strict --validate-icons
+python -m unittest discover -s tests -v
+```
+
