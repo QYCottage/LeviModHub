@@ -1,0 +1,77 @@
+name: PR validation
+
+on:
+  pull_request:
+    paths:
+      - "mods/**"
+      - "schemas/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/pr-check.yml"
+      - ".github/workflows/catalog.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Python validation dependencies
+        run: python -m pip install --quiet pillow pillow-jxl-plugin jsonschema requests
+      - name: Run offline schema validation across all mods
+        run: python scripts/schema_validator.py --require-jsonschema
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Detect changed mods in PR
+        id: changed
+        run: |
+          CHANGED_MODS=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- mods/ | cut -d/ -f2 | sort -u | tr '\n' ' ')
+          echo "mods=$CHANGED_MODS" >> "$GITHUB_OUTPUT"
+          if [ -n "${CHANGED_MODS// /}" ]; then
+            echo "has_changed_mods=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changed_mods=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore ClamAV virus database cache
+        if: steps.changed.outputs.has_changed_mods == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /var/lib/clamav
+          key: ${{ runner.os }}-clamav-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-clamav-
+      - name: Install ClamAV and update signatures
+        if: steps.changed.outputs.has_changed_mods == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam || true
+          sudo freshclam --quiet || true
+          sudo chmod -R a+rX /var/lib/clamav || true
+      - name: Validate added and updated mods strictly
+        if: steps.changed.outputs.has_changed_mods == 'true'
+        run: |
+          export HUB_RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main"
+          python scripts/build_catalog.py \
+            --check-only \
+            --strict \
+            --no-fallback \
+            --changed-base "origin/${{ github.base_ref }}" \
+            --only-changed-mods \
+            --validate-icons \
+            --require-clamav \
+            --require-all-decoders \
+            --github-annotations
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

@@ -1508,6 +1508,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--strict", action="store_true", help="Fail instead of falling back to previous catalog entries.")
     parser.add_argument("--check-only", action="store_true", help="Validate mods without writing dist/catalog.json.")
     parser.add_argument("--changed-base", default="", help="Only build/validate mods changed relative to git ref.")
+    parser.add_argument("--only-changed-mods", action="store_true", help="With --changed-base, never expand to all mods when scripts/schemas change.")
     parser.add_argument("--mods", default="", help="Comma-separated list of mod IDs to process.")
     parser.add_argument("--no-reuse", action="store_true", help="Do not reuse immutable releases from previous catalog.")
     parser.add_argument("--no-fallback", action="store_true", help="Skip fetching CATALOG_FALLBACK_URL.")
@@ -1541,9 +1542,15 @@ def main(argv: list[str] | None = None) -> int:
             full_rebuild, changed_ids, removed_ids = detect_changed_mods(args.changed_base)
             for rid in sorted(removed_ids):
                 extra_reports.append(
-                    ModReport(mod_id=rid, source=MODS_ROOT / rid / "mod.json", status="removed", note="deleted in PR")
+                    ModReport(
+                        mod_id=rid,
+                        source=MODS_ROOT / rid / "mod.json",
+                        provider="-",
+                        status="removed",
+                        note="deleted in PR",
+                    )
                 )
-            if not full_rebuild:
+            if not full_rebuild or args.only_changed_mods:
                 selected_sources = [s for s in all_sources if s.parent.name in changed_ids]
                 for s in all_sources:
                     if s.parent.name not in changed_ids:
@@ -1551,6 +1558,7 @@ def main(argv: list[str] | None = None) -> int:
                             ModReport(
                                 mod_id=s.parent.name,
                                 source=s,
+                                provider="-",
                                 status="skipped",
                                 note="unchanged in PR",
                             )
