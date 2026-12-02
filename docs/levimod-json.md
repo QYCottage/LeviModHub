@@ -54,12 +54,20 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 }
 ```
 
-- Supported direct asset extensions: `.levipack`, `.zip`, `.so`, `.mcmod`.
+- Supported direct asset extensions: `.levipack`, `.zip`, `.so`, `.mcmod`. `.apk` files are ignored (not supported by LeviLauncher).
 - If `abis` is omitted for a file, the builder automatically infers `arm64-v8a`, `armeabi-v7a`, `x86_64`, or `x86` from the filename when possible.
+
+### `branch_only` trade-offs
+
+When `mod.json` uses `"manifest_mode": "branch_only"` (for repos whose older release tags lack or froze `levimod.json`):
+
+- One `levimod.json` from the target branch is reused across **all** releases.
+- `minecraft_versions` and `release_assets` rules come from today's branch rather than historical tags, so older releases share the current branch's compatibility list.
+- Each release's own GitHub release body is still used for its `changelog` preview.
 
 ## 4. `download` & inline `releases[]` (URL provider)
 
-- For `"type": "direct"`, **`sha256` is required** (64-hex digest). Direct hosts other than `github.com` succeed with a warning.
+- For `"type": "direct"`, **`sha256` is recommended**. If omitted, the builder streams the asset once to compute and cache its digest with a warning (failing only in `--strict` if unreachable). Direct hosts other than `github.com` succeed with a warning.
 - For `"type": "browser"` or `"type": "ad"`, `sha256` is not required.
 
 ### Example: URL manifest with inline `releases[]`
