@@ -1,6 +1,6 @@
 # Hub Behavior, Fallbacks & Error Handling
 
-How `scripts/build_catalog.py` discovers mods, handles errors, caches assets, and keeps `catalog.json` online.
+How `scripts/build_catalog.py` decides what to publish, what to skip and what to carry over, and what it tells you when it does. Read [Reading a build report](#2-reading-a-build-report) first if you are looking at a red or yellow run.
 
 ## 1. Build pipeline
 

@@ -1,6 +1,8 @@
 # `mod.json` Reference
 
-Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`, and all files are validated offline against [schemas/mod.schema.json](../schemas/mod.schema.json).
+This is the file you add to LeviModHub to register a mod. Its folder name must match `id` exactly, and it is validated offline against [schemas/mod.schema.json](../schemas/mod.schema.json).
+
+Only `id` is required for every provider; each provider section below lists just the fields that provider reads. If you are unsure which one you need, start with [Choosing a provider](../README.md#choosing-a-provider).
 
 ## 1. Common fields (all providers)
 
@@ -10,7 +12,7 @@ Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`
 | `provider` | string | No | `"static"` (default when omitted), `"github"`, or `"url"`. |
 | `enabled` | boolean | No | Set `false` to disable a mod cleanly without deleting its registration (`true` by default). |
 | `schema_version` | integer | No | Optional registration schema version (`1` or `2`). |
-| `override_mode` | string | No | `"fallback"` (default: `mod.json` fills missing upstream fields) or `"override"` (`mod.json` replaces upstream fields, and an invalid upstream value for a replaced field is reported as a note rather than failing the build). |
+| `override_mode` | string | No | `"fallback"` (default) fills only fields the upstream manifest leaves empty; `"override"` replaces them, and an invalid upstream value for a replaced field becomes a note instead of a build failure. See [the override example](#example-github-with-override-hub-branding). |
 | `info` / `overrides` | object | No | Hub-level metadata overrides/fallbacks (`name`, `author`, `summary`, `description`, `homepage_url`, `icon_url`, `icon`, `tags`, `license`, `screenshots`, `links`, `dependencies`, `min_launcher_version`). |
 | `release_assets` | object | No | Override or default asset rules (`include`, `exclude`, `labels`, `abis`). |
 | `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
@@ -32,7 +34,7 @@ Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`
 | `fallback_refs` | string[] | `[]` | Ordered list of branch/ref names (e.g. `["main", "master"]`). |
 | `manifest_mode` | string | `"tag_then_fallback"` | `"tag_then_fallback"` (check tag, fallback to `fallback_refs` on newest candidate only), `"branch_only"` (read manifest once from `fallback_refs` for all releases), or `"mod_json_only"` (use `mod.json` without any `levimod.json`). |
 | `include_prereleases` | boolean | `false` | Set `true` to include GitHub prereleases. |
-| `max_releases` | integer | `20` | Maximum releases fetched/retained (`1`–`100`). |
+| `max_releases` | integer | `20` | Releases fetched and retained. No upper bound; above 100 the API is paged. |
 
 ### Example: `github` with `branch_only` (stale tag manifests)
 
@@ -97,7 +99,7 @@ Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`
 | --- | --- | --- | --- |
 | `metadata_url` | string | Required | HTTPS URL to the current `levimod.json`. |
 | `metadata_urls` | string[] | `[]` | Up to `100` immutable historical `levimod.json` snapshot URLs. |
-| `max_releases` | integer | `20` | Maximum releases retained (`1`–`100`). |
+| `max_releases` | integer | `20` | Releases retained. No upper bound. |
 
 ```json
 {

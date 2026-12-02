@@ -1,6 +1,6 @@
 # `levimod.json` Reference
 
-Upstream manifests are validated against [schemas/levimod.schema.json](../schemas/levimod.schema.json).
+A `levimod.json` in a mod's own repository lets the hub pick up new releases without anyone editing this repository. The builder reads it on every run, so a version published upstream appears in the catalog within a day. It is validated against [schemas/levimod.schema.json](../schemas/levimod.schema.json).
 
 ## 1. Top-level fields
 

@@ -10,12 +10,12 @@ Discord developers can publish releases and updates using `[LeviMod]` messages i
 
 | Page | Covers |
 | --- | --- |
-| [Discord publishing](docs/discord-publishing.md) | `[LeviMod]` forum publishing, ownership rules, and attachment mirroring |
-| [Hub behavior & error handling](docs/hub-behavior.md) | Retries, exception catches, `branch_only` / `frozen` fallbacks, caching, and dead-link sweep |
-| [`mod.json` reference](docs/mod-json.md) | All registration fields, `override_mode`, `manifest_mode`, and provider examples |
-| [`levimod.json` reference](docs/levimod-json.md) | Upstream manifest fields, `release_assets`, inline `releases[]`, and `sha256` rules |
-| [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Allowed icon formats, normalization, additive `catalog.json` fields, artifacts, and workflows |
-| [Changelog](CHANGELOG.md) | Catalog format versions, what each release added, and how that maps to `schema_version` |
+| [`mod.json` reference](docs/mod-json.md) | The registration file every mod needs: fields per provider, `manifest_mode`, `override_mode`. |
+| [`levimod.json` reference](docs/levimod-json.md) | The upstream manifest a mod publishes so new releases are picked up automatically. |
+| [Discord publishing](docs/discord-publishing.md) | Publishing a release from a forum post with `[LeviMod]`, and who is allowed to. |
+| [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Icon formats and normalization, what lands in `dist/`, and what the workflows check. |
+| [Hub behavior & error handling](docs/hub-behavior.md) | What a build reports, when it warns instead of failing, and what it caches. |
+| [Changelog](CHANGELOG.md) | Catalog format versions and how they map to `schema_version`. |
 
 Each mod carries `summary` for the mod card, `description` for the full explanation, and a `changelog` per release. Set `info.summary` and a top-level `changelog` in the manifest to control them; when `summary` is absent the hub derives one from `description`. URL registrations can keep immutable snapshots in `metadata_urls`, newest first, so closely spaced updates preserve release history.
 

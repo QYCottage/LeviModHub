@@ -1,5 +1,7 @@
 # Icons, Catalog Output & CI Workflows
 
+What an icon may be, what the published catalog and its companion files look like, and what the workflows verify before anything is deployed.
+
 ## 1. Icon pipeline & normalization
 
 Icons are normalised to what Android clients decode natively (`BitmapFactory`, API 21+; [Glide 5](https://github.com/bumptech/glide) in the reference launcher on `minSdkVersion 28`):
@@ -28,8 +30,10 @@ Sidecar artifacts in `dist/`:
 
 ## 3. Workflows & local checks
 
-- **[pr-check.yml](../.github/workflows/pr-check.yml)**: runs offline schema validation, unit tests, a 3-provider live smoke check (`waila,levimap,moreinfo`), and strict validation on PR-changed mods. Both workflows cache `scripts/requirements.txt` through `setup-python` and are bounded by `timeout-minutes`.
-- **[catalog.yml](../.github/workflows/catalog.yml)**: runs on `main` pushes, manual dispatch, and every **24 hours** (`0 0 * * *`) with `--keep-going --normalize-icons --sweep-links`, skipping deploy when `meta.json` reports `changed: false`.
+- **[pr-check.yml](../.github/workflows/pr-check.yml)** — offline schema validation, unit tests, a three-provider live smoke check (`waila,levimap,moreinfo`), then strict validation of the mods the PR changed. Capped at 20 minutes because someone is waiting on it.
+- **[catalog.yml](../.github/workflows/catalog.yml)** — on `main` pushes, manual dispatch, and every 24 hours (`0 0 * * *`), running `--keep-going --normalize-icons --sweep-links`. Deploy is skipped when `meta.json` reports `changed: false`. No job timeout: the per-mod deadline bounds the work, and a daily run over a few dozen mods gains nothing from a second cap.
+
+Both cache `scripts/requirements.txt` through `setup-python`.
 
 ```bash
 python scripts/schema_validator.py --require-jsonschema
