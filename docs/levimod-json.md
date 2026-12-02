@@ -12,7 +12,7 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 | `minecraft_versions` | string[] | Conditional | Supported Minecraft versions (supports exact, `X`/`x`/`*` wildcards like `1.26.5X.X` or `1.26.5*`, and numeric `>=` like `>=1.26.45.1`). Required unless `releases[]` is provided. |
 | `info` | object | Yes | Mod metadata (`name`, `author`, `description`, etc.). |
 | `published_at` | string | URL mode | ISO-8601 timestamp with timezone (e.g. `2026-10-01T00:00:00Z`). Optional for `github` mode (GitHub release timestamp is used). |
-| `changelog` | string | No | Release notes (up to `16000` chars; `catalog.json` stores a `280`-char preview + `changelog_url`). |
+| `changelog` | string | No | Release notes (up to `16000` chars; `catalog.json` stores a `500`-char preview + `changelog_url`). |
 | `prerelease` | boolean | No | Marks release as prerelease. |
 | `min_launcher_version` | string | No | Optional minimum client version gate. |
 | `release_assets` | object | No | Asset filter and metadata rules for `github` mode. |
@@ -26,7 +26,7 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 | --- | --- | --- | --- |
 | `name` | string | Yes | Display name (capped at `80` chars in catalog). |
 | `author` | string | Yes | Author credit (capped at `120` chars). |
-| `description` | string | Yes | Full description (capped at `320` chars in the catalog; longer text is trimmed with a warning). |
+| `description` | string | Yes | Full description (capped at `1000` chars in the catalog; longer text is trimmed with a warning). |
 | `summary` | string | No | Short card preview (`1`–`240` chars; auto-derived from `description` if omitted). |
 | `homepage_url` | string | No | HTTPS URL (defaults to `https://github.com/<repository>` in `github` mode). |
 | `icon` | string | No | Relative path inside repo (resolved via `raw.githubusercontent.com` or `urljoin`). |

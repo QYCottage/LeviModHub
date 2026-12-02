@@ -60,12 +60,11 @@ ignores the new fields and continues to work.
   is roughly a third of the bytes of the previous pretty-printed output.
   `meta.json` reports the result as `size_bytes`. If you need to read it by hand,
   `python -m json.tool` is one pipe away.
-- `description` is capped at **320 characters** in the catalog — enough for the
-  card, not the whole readme. A longer value is trimmed and the build says so;
-  it never drops the mod over it, in any mode including `--strict`. The full
-  text stays in the manifest.
-- `changelog` is a 280-character preview. `changelog_url` carries the full notes
-  and is set for every release that has a release page.
+- `description` is capped at **1 000 characters** in the catalog. A longer value
+  is trimmed and the build says so; it never drops the mod over it, in any mode
+  including `--strict`. The full text stays in the manifest.
+- `changelog` is a **500-character** preview per release. `changelog_url` carries
+  the full notes and is set for every release that has a release page.
 - `icon_url` points at a hub-hosted WebP rather than the upstream file, so the
   bytes served are the bytes that were validated. PNG, WebP and JPEG are
   accepted; JPEG XL and AVIF are not, because Android cannot decode them.

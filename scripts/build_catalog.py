@@ -71,9 +71,9 @@ TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 # This bounds a single mod, not the job: when it fires the remaining releases of
 # that mod are skipped and the build carries on.
 PER_MOD_DEADLINE_SECONDS = 180.0
-CHANGELOG_PREVIEW_LIMIT = 280
+CHANGELOG_PREVIEW_LIMIT = 500
 # The catalog card shows a couple of lines; the full text stays in the manifest.
-DESCRIPTION_LIMIT = 320
+DESCRIPTION_LIMIT = 1000
 SWEEP_OLD_SLICE_LIMIT = 50
 # A previous catalog older than this is flagged: every frozen entry is that stale.
 FALLBACK_STALE_DAYS = 7

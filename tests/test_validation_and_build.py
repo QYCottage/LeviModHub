@@ -1134,7 +1134,7 @@ class CatalogBuilderTests(unittest.TestCase):
             )
             self.assertIsNotNone(mod, rep.errors)
             self.assertLessEqual(len(mod["description"]), build_catalog.DESCRIPTION_LIMIT)
-            self.assertTrue(any("trimmed to 320" in w for w in rep.warnings))
+            self.assertTrue(any(f"trimmed to {build_catalog.DESCRIPTION_LIMIT}" in w for w in rep.warnings))
 
     def test_report_outcome_and_stage_attribution(self):
         """Diagnostics carry a stage, and the outcome says what happened."""
