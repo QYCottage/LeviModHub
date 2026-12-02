@@ -2,7 +2,7 @@
 
 ## 1. Icon pipeline & normalization
 
-Icons are normalised to what Android clients decode natively (`BitmapFactory`, API 21+; Glide 5 in the reference launcher on `minSdkVersion 28`):
+Icons are normalised to what Android clients decode natively (`BitmapFactory`, API 21+; [Glide 5](https://github.com/bumptech/glide) in the reference launcher on `minSdkVersion 28`):
 
 - **Allowed formats**: **static PNG, WebP, and JPEG** (local `mods/<id>/icon.<ext>`, `icon_url`, or `info.icon`).
 - **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, animated GIF/WebP).

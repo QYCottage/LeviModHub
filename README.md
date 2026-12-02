@@ -1,6 +1,6 @@
 # LeviModHub
 
-LeviModHub publishes a mod catalog for Minecraft: Bedrock launchers. `catalog.json` is a plain HTTPS document with no client-specific format, so any launcher that reads it can offer these mods; LeviLauncher for Android is the reference consumer.
+[LeviModHub](https://github.com/QYCottage/LeviModHub) publishes a mod catalog for Minecraft: Bedrock launchers. `catalog.json` is a plain HTTPS document with no client-specific format, so any launcher that reads it can offer these mods; [LeviLauncher](https://github.com/LiteLDev/LeviLauncher-Android) for Android is the reference consumer.
 
 A mod can be registered here as a static entry, or it can publish its own manifest so that new releases are discovered automatically — from GitHub Releases, or from a stable `levimod.json` URL.
 
@@ -24,7 +24,7 @@ For mods that publish files through GitHub Releases, add a `levimod.json` file t
 
 A working example can be found here:
 
-[QYCottage/BedrockTools - levimod.json](https://github.com/QYCottage/BedrockTools/blob/main/levimod.json)
+[BedrockTools `levimod.json`](https://github.com/QYCottage/BedrockTools/blob/main/levimod.json)
 
 Example:
 
@@ -34,7 +34,7 @@ Example:
   "id": "your-mod-id",
   "version": "1.0.0",
   "minecraft_versions": [
-    "1.26.45.1"
+    "1.26.6X.X"
   ],
   "info": {
     "name": "Your Mod",
@@ -43,7 +43,8 @@ Example:
     "homepage_url": "https://github.com/you/your-mod",
     "icon": "assets/icon.png",
     "tags": [
-      "Utility"
+      "Utility",
+      "HUD"
     ]
   },
   "release_assets": {
@@ -131,6 +132,8 @@ For a page such as MediaFire, use:
 ```json
 "type": "browser"
 ```
+
+Use `"type": "ad"` for a link shortener that shows an interstitial before the file, which is what several published mods use today.
 
 For a direct `.levipack`, `.so`, `.zip`, or `.mcmod` URL, include `sha256`:
 
