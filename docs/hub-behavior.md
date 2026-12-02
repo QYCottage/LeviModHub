@@ -11,22 +11,31 @@ How `scripts/build_catalog.py` decides what to publish, what to skip and what to
 
 ## 2. Reading a build report
 
-Every message is a diagnostic with a **stage** and a **severity**. The summary's
-`Outcome` column answers the question an operator actually has:
+Every message is a diagnostic with a **stage** and a **severity**, and the summary
+is ordered so the answer to "what happened" is the first thing on the page.
 
-| Outcome | Status | Meaning |
-| --- | --- | --- |
-| published | `ok`, `warn`, `cached` | In `catalog.json`, built this run |
-| retained | `frozen` | Kept from the previous catalog after a transient failure |
-| skipped | `skipped` | `enabled: false` or unchanged in a filtered PR build |
-| removed | `removed` | Registration deleted |
-| dropped | `unavailable` | Could not be built; not in the catalog |
-| failed | `error` | Blocked the build (`--strict`) or would have |
+```
+- **Mods**: 26 checked · 24 published · 2 skipped · 0 dropped · 0 failed
+- **Releases**: 52 published · 20 excluded
+- **Catalog**: https://<owner>.github.io/<repo>/catalog.json · 53,190 bytes
+```
 
-Below the table, a `Diagnostics` block groups every message by stage —
-`manifest`, `source`, `assets`, `digest`, `compatibility`, `cache`, `icon`,
-`catalog`, `policy` — so "why is this mod a warning" is answered without reading
-the builder. GitHub annotations carry the stage in the message text.
+The catalog URL is derived at run time from `HUB_PAGES_BASE`, falling back to
+`GITHUB_REPOSITORY`, so a fork reports its own address rather than the upstream
+one. It is omitted in `--check-only`, where nothing is deployed.
+
+Then four sections, in this order:
+
+| Section | Lists |
+| --- | --- |
+| **Not published** | Mods that produced no catalog entry, one row each: `skipped` (`enabled: false`), `dropped` (could not be built), `failed` (blocked the build) |
+| **Excluded releases** | One row per release left out, linked to that release on GitHub, with the reason: no `levimod.json` at that tag, no supported file, or manifest/tag version mismatch |
+| **Icons processed** | Only mods whose icon was normalized or rejected; a plain reuse is not worth a row |
+| **Published** | Every mod that shipped, with its latest version and release count |
+
+**Other notes** follows when there is anything left that those sections do not
+cover — cache decisions, `release_overrides` in effect, icon advisories. Per-release
+skips are deliberately not repeated there; they are already one row each above.
 
 ## 3. Severity policy (`severity(kind, strict)`)
 

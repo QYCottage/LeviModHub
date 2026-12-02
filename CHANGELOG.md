@@ -113,10 +113,13 @@ predate this release but were never given a version of their own:
 
 Not part of the format, but they change what a build reports.
 
+- The build summary is sectioned rather than one wide table: the deployed catalog
+  URL and counts first, then **Not published**, **Excluded releases** (one row per
+  release, linked to it on GitHub, with the reason), **Icons processed** and
+  **Published**. The catalog URL is derived from `HUB_PAGES_BASE` or
+  `GITHUB_REPOSITORY`, so a fork reports its own address.
 - Every message carries a stage (`manifest`, `source`, `assets`, `digest`,
-  `compatibility`, `cache`, `icon`, `catalog`, `policy`) and a severity, and the
-  summary says whether a mod was published, retained from the previous catalog,
-  skipped, dropped or failed.
+  `compatibility`, `cache`, `icon`, `catalog`, `policy`) and a severity.
 - The summary names how old the previous catalog is, and flags it once it is
   more than a week old.
 - Missing digests are backfilled newest-release-first under a per-build budget

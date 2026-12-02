@@ -492,6 +492,9 @@ class ModReport:
     icon_summary: str = "-"
     note: str = ""
     stage: str = "policy"
+    # (version, reason) for every release left out, so the summary can list them
+    # without parsing warning strings back apart.
+    skips: list[tuple[str, str, str]] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
     notes: DiagnosticList = field(init=False)
     warnings: DiagnosticList = field(init=False)
@@ -1581,6 +1584,7 @@ def load_github_mod(
     per_mod_deadline: float = PER_MOD_DEADLINE_SECONDS,
     warnings_out: list[str],
     notes_out: list[str],
+    skips_out: Optional[list[tuple[str, str]]] = None,
 ) -> tuple[dict[str, Any], bool]:
     deadline = time.monotonic() + per_mod_deadline
     repository = require_text(registration, "repository", source)
@@ -1616,6 +1620,10 @@ def load_github_mod(
     override_mode, _ = extract_registration_overrides(registration)
     release_overrides = extract_release_overrides(registration, source)
     used_overrides: set[str] = set()
+
+    def _record_skip(version: str, reason: str, url: str = "") -> None:
+        if skips_out is not None:
+            skips_out.append((version, reason, url))
 
     fallback_refs = _collect_fallback_refs(registration)
     if manifest_mode == "branch_only" and not fallback_refs:
@@ -1841,6 +1849,11 @@ def load_github_mod(
                         warnings_out.append(
                             f"{effective_repository} {tag} has no {metadata_path}; skipping release"
                         )
+                        _record_skip(
+                            expected_version,
+                            f"no {metadata_path} at that tag",
+                            str(release.get("html_url") or ""),
+                        )
                         return None, None, manifest_ref
 
             if manifest:
@@ -1848,6 +1861,11 @@ def load_github_mod(
                 if manifest_version != expected_version:
                     warnings_out.append(
                         f"{manifest_source}: version {manifest_version} does not match tag {tag}; skipping release"
+                    )
+                    _record_skip(
+                        expected_version,
+                        f"manifest says {manifest_version} but the tag says {expected_version}",
+                        str(release.get("html_url") or ""),
                     )
                     return None, None, manifest_ref
             else:
@@ -1882,6 +1900,11 @@ def load_github_mod(
         )
         if not assets:
             warnings_out.append(f"{effective_repository} {tag} has no supported release assets; skipping release")
+            _record_skip(
+                expected_version,
+                "no supported file in the release",
+                str(release.get("html_url") or ""),
+            )
             return None, None, manifest_ref
 
         if manifest_mode in ("branch_only", "mod_json_only"):
@@ -2565,6 +2588,7 @@ def process_single_mod(
                 per_mod_deadline=per_mod_deadline,
                 warnings_out=report.warnings,
                 notes_out=report.notes,
+                skips_out=report.skips,
             )
             report.status = "cached" if used_cache else "ok"
         elif provider == "url":
@@ -2718,48 +2742,96 @@ def render_markdown_summary(
     changed: Optional[bool],
     mode_label: str,
     fallback_note: Optional[str] = None,
+    catalog_url: Optional[str] = None,
 ) -> str:
     counts = {s: 0 for s in ("ok", "cached", "frozen", "skipped", "removed", "unavailable", "warn", "error")}
     for rep in reports:
         counts[rep.status] = counts.get(rep.status, 0) + 1
 
-    lines = [
-        f"## LeviModHub {mode_label}",
-        "",
-        (
-            f"- **Mods checked**: {len(reports)} | **OK**: {counts['ok']} | "
-            f"**Cached**: {counts['cached']} | **Frozen**: {counts['frozen']} | "
-            f"**Skipped**: {counts['skipped']} | **Removed**: {counts['removed']} | "
-            f"**Unavailable**: {counts['unavailable']} | **Warnings**: {counts['warn']} | **Errors**: {counts['error']}"
-        ),
-    ]
-    if catalog_size_bytes is not None:
-        lines.append(f"- **Minified catalog size**: {catalog_size_bytes:,} bytes")
+    published = [r for r in reports if r.status in ("ok", "cached", "warn", "frozen")]
+    skipped_mods = [r for r in reports if r.status == "skipped"]
+    dropped = [r for r in reports if r.status == "unavailable"]
+    failed = [r for r in reports if r.status == "error"]
+    releases_published = sum(r.releases_count for r in published)
+    releases_excluded = sum(len(r.skips) for r in reports)
+
+    lines = [f"## LeviModHub {mode_label}", ""]
+    lines.append(
+        f"- **Mods**: {len(reports)} checked · **{len(published)} published** · "
+        f"{len(skipped_mods)} skipped · {len(dropped)} dropped · {len(failed)} failed"
+    )
+    lines.append(
+        f"- **Releases**: **{releases_published} published** · {releases_excluded} excluded"
+    )
+    if catalog_url:
+        size = f" · {catalog_size_bytes:,} bytes" if catalog_size_bytes is not None else ""
+        lines.append(f"- **Catalog**: {catalog_url}{size}")
+    elif catalog_size_bytes is not None:
+        lines.append(f"- **Catalog**: {catalog_size_bytes:,} bytes")
     if changed is not None:
-        lines.append(f"- **Catalog changed**: {'yes' if changed else 'no (deploy skipped)'}")
+        lines.append(f"- **Changed**: {'yes' if changed else 'no, deploy skipped'}")
     if fallback_note:
         lines.append(f"- **Previous catalog**: {fallback_note}")
 
-    lines.extend([
-        "",
-        "| Mod | Provider | Outcome | Status | Latest | Releases | Icon | Notes |",
-        "| --- | --- | --- | --- | --- | ---: | --- | --- |",
-    ])
-    for rep in reports:
-        combined = rep.errors + rep.warnings + rep.notes + ([rep.note] if rep.note else [])
-        detail = "; ".join(combined) or "-"
-        detail = detail.replace("|", "\\|").replace("\n", " ")
-        if len(detail) > 160:
-            detail = detail[:157] + "…"
-        lines.append(
-            f"| `{rep.mod_id}` | {rep.provider} | {rep.outcome} | {rep.status.upper()} | "
-            f"{rep.latest_version or '-'} | {rep.releases_count} | {rep.icon_summary} | {detail} |"
-        )
+    # 1. mods that were not published at all
+    if skipped_mods or dropped or failed:
+        lines.extend(["", "### Not published", "", "| Mod | Outcome | Reason |", "| --- | --- | --- |"])
+        for rep in skipped_mods:
+            reason = rep.note or "disabled"
+            lines.append(f"| `{rep.mod_id}` | skipped | {_cell(reason)} |")
+        for rep in dropped:
+            reason = (rep.errors + rep.warnings)[0] if (rep.errors or rep.warnings) else "no releases"
+            lines.append(f"| `{rep.mod_id}` | dropped | {_cell(reason)} |")
+        for rep in failed:
+            reason = rep.errors[0] if rep.errors else "build failed"
+            lines.append(f"| `{rep.mod_id}` | failed | {_cell(reason)} |")
+
+    # 2. releases left out, one row each
+    excluded = [
+        (rep.mod_id, version, reason, url)
+        for rep in reports
+        for version, reason, url in rep.skips
+    ]
+    if excluded:
+        lines.extend(["", f"### Excluded releases ({len(excluded)})", "",
+                      "| Release | Why |", "| --- | --- |"])
+        for mod_id, version, reason, url in sorted(excluded):
+            label = f"`{mod_id}` {version or '-'}"
+            if url:
+                lines.append(f"| [{label}]({url}) | {_cell(reason)} |")
+            else:
+                lines.append(f"| {label} | {_cell(reason)} |")
+
+    # 3. icons that needed work, since a plain reuse is not worth a row
+    icon_rows = [
+        (r.mod_id, r.icon_summary)
+        for r in reports
+        if r.icon_summary and r.icon_summary not in ("-", "none") and "(reused)" not in r.icon_summary
+    ]
+    if icon_rows:
+        lines.extend(["", f"### Icons processed ({len(icon_rows)})", "",
+                      "| Mod | Result |", "| --- | --- |"])
+        for mod_id, summary in sorted(icon_rows):
+            lines.append(f"| `{mod_id}` | {_cell(summary)} |")
+
+    # 4. what shipped
+    lines.extend(["", f"### Published ({len(published)})", "",
+                  "| Mod | Latest | Releases |", "| --- | --- | ---: |"])
+    for rep in published:
+        latest = rep.latest_version or "-"
+        suffix = " *(retained)*" if rep.status == "frozen" else ""
+        lines.append(f"| `{rep.mod_id}` | {latest}{suffix} | {rep.releases_count} |")
 
     detail_block = _render_diagnostics(reports)
     if detail_block:
         lines.extend(["", detail_block])
     return "\n".join(lines) + "\n"
+
+
+def _cell(text: str, limit: int = 90) -> str:
+    """One markdown table cell: single line, no pipes, not endless."""
+    flat = " ".join(str(text).split()).replace("|", "\\|")
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 def _render_diagnostics(reports: list[ModReport]) -> str:
@@ -2768,12 +2840,17 @@ def _render_diagnostics(reports: list[ModReport]) -> str:
     if not interesting:
         return ""
 
-    lines = ["### Diagnostics", ""]
+    lines = ["### Other notes", ""]
     for rep in sorted(interesting, key=lambda r: r.mod_id):
-        lines.append(f"**`{rep.mod_id}`** — {rep.outcome} ({rep.status})")
         by_stage: dict[str, list[Diagnostic]] = {}
         for diagnostic in rep.diagnostics:
+            # Releases left out are already one row each under "Excluded releases".
+            if diagnostic.message.endswith("; skipping release"):
+                continue
             by_stage.setdefault(diagnostic.stage, []).append(diagnostic)
+        if not by_stage:
+            continue
+        lines.append(f"**`{rep.mod_id}`** — {rep.outcome} ({rep.status})")
         for stage in DIAGNOSTIC_STAGES:
             entries = by_stage.pop(stage, None)
             if not entries:
@@ -2787,7 +2864,7 @@ def _render_diagnostics(reports: list[ModReport]) -> str:
             for diagnostic in entries:
                 lines.append(f"  - {diagnostic.severity}: {diagnostic.message}")
         lines.append("")
-    return "\n".join(lines).rstrip()
+    return "\n".join(lines).rstrip() if len(lines) > 2 else ""
 
 
 def _select_sources(args: argparse.Namespace) -> tuple[list[Path], list[Path], list[ModReport]]:
@@ -3031,6 +3108,11 @@ def main(argv: list[str] | None = None) -> int:
             changed=changed,
             mode_label="PR Validation" if args.check_only else "Catalog Build",
             fallback_note=fallback_note,
+            catalog_url=(
+                None
+                if args.check_only
+                else f"{_default_hub_pages_base()}/catalog.json"
+            ),
         )
         print(summary_md)
 
