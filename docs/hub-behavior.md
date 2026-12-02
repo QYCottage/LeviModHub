@@ -37,6 +37,17 @@ Then four sections, in this order:
 cover — cache decisions, `release_overrides` in effect, icon advisories. Per-release
 skips are deliberately not repeated there; they are already one row each above.
 
+Every name is a link, so a row can be acted on without searching for it:
+
+| Column | Links to |
+| --- | --- |
+| Mod, in any section | `https://github.com/<owner>/<repo>` for a `github` mod; otherwise the file itself — the direct or ad download URL |
+| Latest, under **Published** | The release page for a `github` mod; otherwise the file |
+| Release, under **Excluded releases** | That release's page on GitHub |
+
+A `github` mod links its repository even when it is skipped, so a disabled mod is
+still one click away.
+
 ## 3. Severity policy (`severity(kind, strict)`)
 
 One rule applies everywhere: **daily publish warns/freezes and keeps going; PR (`--strict`) fails.**

@@ -116,7 +116,8 @@ Not part of the format, but they change what a build reports.
 - The build summary is sectioned rather than one wide table: the deployed catalog
   URL and counts first, then **Not published**, **Excluded releases** (one row per
   release, linked to it on GitHub, with the reason), **Icons processed** and
-  **Published**. The catalog URL is derived from `HUB_PAGES_BASE` or
+  **Published**. Every mod name links to its repository, or to the file itself for
+  a `url` or `static` mod, and each latest version links to its release page. The catalog URL is derived from `HUB_PAGES_BASE` or
   `GITHUB_REPOSITORY`, so a fork reports its own address.
 - Every message carries a stage (`manifest`, `source`, `assets`, `digest`,
   `compatibility`, `cache`, `icon`, `catalog`, `policy`) and a severity.

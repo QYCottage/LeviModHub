@@ -495,6 +495,10 @@ class ModReport:
     # (version, reason) for every release left out, so the summary can list them
     # without parsing warning strings back apart.
     skips: list[tuple[str, str, str]] = field(default_factory=list)
+    # Where to read more: the repository for a GitHub mod, otherwise the file
+    # itself. The summary links the name and the version to these.
+    source_url: str = ""
+    latest_url: str = ""
     diagnostics: list[Diagnostic] = field(default_factory=list)
     notes: DiagnosticList = field(init=False)
     warnings: DiagnosticList = field(init=False)
@@ -2224,6 +2228,32 @@ def load_url_mod(
     return catalog_mod
 
 
+def _link_targets(
+    report: "ModReport", mod: dict[str, Any], provider: str, repository: str = ""
+) -> None:
+    """Record where a reader can go for this mod and for its newest release.
+
+    GitHub mods point at the repository and the release page. Everything else
+    points at the file itself, because a url or static mod has no page of its own.
+    """
+    releases = mod.get("releases") or []
+    newest = releases[0] if releases else {}
+    assets = newest.get("assets") or []
+
+    def _file_url(release: dict[str, Any]) -> str:
+        if release.get("assets"):
+            return str(release["assets"][0].get("download_url") or "")
+        return str(release.get("download_url") or "")
+
+    if provider == "github":
+        homepage = str(mod.get("homepage_url") or "")
+        report.source_url = f"https://github.com/{repository}" if repository else homepage
+        report.latest_url = str(newest.get("source_url") or "") or _file_url(newest)
+    else:
+        report.source_url = str(mod.get("homepage_url") or "") or _file_url(newest)
+        report.latest_url = _file_url(newest)
+
+
 def _apply_legacy_names(mod: dict[str, Any], previous_mods: dict[str, dict[str, Any]]) -> dict[str, Any]:
     previous = previous_mods.get(mod["id"], {})
     names = previous.get("legacy_names", []) if isinstance(previous, dict) else []
@@ -2550,6 +2580,9 @@ def process_single_mod(
         return None, report, None
 
     data = json.loads(source.read_text(encoding="utf-8"))
+    # Set the link before any early return, so a skipped mod is still reachable.
+    if data.get("provider") == "github" and data.get("repository"):
+        report.source_url = f"https://github.com/{data['repository']}"
     if data.get("enabled", True) is False:
         report.status = "skipped"
         report.note = "disabled"
@@ -2656,6 +2689,7 @@ def process_single_mod(
     report.releases_count = len(mod.get("releases", []))
     if mod.get("releases"):
         report.latest_version = str(mod["releases"][0].get("version", ""))
+    _link_targets(report, mod, provider, str(data.get("repository") or ""))
 
     staging_target = (
         icons_staging_dir
@@ -2782,13 +2816,13 @@ def render_markdown_summary(
         lines.extend(["", "### Not published", "", "| Mod | Outcome | Reason |", "| --- | --- | --- |"])
         for rep in skipped_mods:
             reason = rep.note or "disabled"
-            lines.append(f"| `{rep.mod_id}` | skipped | {_cell(reason)} |")
+            lines.append(f"| {_mod_link(rep)} | skipped | {_cell(reason)} |")
         for rep in dropped:
             reason = (rep.errors + rep.warnings)[0] if (rep.errors or rep.warnings) else "no releases"
-            lines.append(f"| `{rep.mod_id}` | dropped | {_cell(reason)} |")
+            lines.append(f"| {_mod_link(rep)} | dropped | {_cell(reason)} |")
         for rep in failed:
             reason = rep.errors[0] if rep.errors else "build failed"
-            lines.append(f"| `{rep.mod_id}` | failed | {_cell(reason)} |")
+            lines.append(f"| {_mod_link(rep)} | failed | {_cell(reason)} |")
 
     # 2. releases left out, one row each
     excluded = [
@@ -2815,21 +2849,30 @@ def render_markdown_summary(
     if icon_rows:
         lines.extend(["", f"### Icons processed ({len(icon_rows)})", "",
                       "| Mod | Result |", "| --- | --- |"])
+        by_id = {r.mod_id: r for r in reports}
         for mod_id, summary in sorted(icon_rows):
-            lines.append(f"| `{mod_id}` | {_cell(summary)} |")
+            lines.append(f"| {_mod_link(by_id[mod_id])} | {_cell(summary)} |")
 
     # 4. what shipped
     lines.extend(["", f"### Published ({len(published)})", "",
                   "| Mod | Latest | Releases |", "| --- | --- | ---: |"])
     for rep in published:
         latest = rep.latest_version or "-"
+        if rep.latest_version and rep.latest_url:
+            latest = f"[{latest}]({rep.latest_url})"
         suffix = " *(retained)*" if rep.status == "frozen" else ""
-        lines.append(f"| `{rep.mod_id}` | {latest}{suffix} | {rep.releases_count} |")
+        lines.append(f"| {_mod_link(rep)} | {latest}{suffix} | {rep.releases_count} |")
 
     detail_block = _render_diagnostics(reports)
     if detail_block:
         lines.extend(["", detail_block])
     return "\n".join(lines) + "\n"
+
+
+def _mod_link(rep: ModReport) -> str:
+    """The mod id, linked to its repository or its file."""
+    label = f"`{rep.mod_id}`"
+    return f"[{label}]({rep.source_url})" if rep.source_url else label
 
 
 def _cell(text: str, limit: int = 90) -> str:
