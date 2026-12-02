@@ -239,14 +239,22 @@ Example GitHub override / tagless configuration:
 - Per release / asset: `changelog_url`, `prerelease`, `min_launcher_version`, and `abi` (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`, `universal` — set explicitly or inferred from asset filenames). Inline `changelog` is capped to a 280-character preview (`changelog_url` holds the full release notes) and `description` is capped at 1,000 characters.
 - Direct asset extensions: `.levipack`, `.zip`, `.so`, and `.mcmod`.
 - Inline `releases[]` for `url` provider: `levimod.json` may include a `releases` array directly so `url` mods can publish release history in a single manifest file instead of maintaining separate snapshot URLs.
+- Required `sha256` on `direct` downloads: `static` (`mod.json`) and `url` (`levimod.json`) releases with `download_type: "direct"` must provide a 64-hex `sha256` digest; non-`github.com` direct hosts are allowed with a warning.
+
+### Generated publish artifacts (`dist/`)
+
+- `catalog.json` — minified `schema_version: 2` mod catalog.
+- `meta.json` — `generated_at`, `mod_count`, `sha256` (digest of the catalog's `mods` array), `changed`, and `size_bytes` for cheap change detection.
+- `verified.json` — `{ "updated_at": ..., "urls": { "<url>": "<last verified ISO-8601>" } }` backing the incremental link sweep.
+- `icons/<id>.webp` — hub-hosted, metadata-stripped, `≤ 512×512` icons (`icon_url` points here; `icon_sha256` records the served digest).
 
 ## Icons and validation
 
 - Supported icon formats: **static PNG, WebP, and JPEG** (matching Android Glide support via `icon_url`, `info.icon`, or local `mods/<id>/icon.<ext>`). Animated PNG/WebP, GIF, SVG, AVIF, and JPEG XL are rejected; PNG or WebP is recommended because JPEG lacks alpha transparency.
-- Limits: `32×32` to `1024×1024` (recommended `≤ 512×512`, square), max `1 MiB` (recommended `≤ 256 KiB`).
-- Hub normalization & security: during catalog builds, valid icons are decoded, stripped of metadata, resized to `≤ 512×512`, re-encoded to canonical WebP under `icons/<id>.webp` with `icon_sha256`, and checked for exact/near-duplicate hashes. Opt-in `--clamav` remains available for local scans.
-- Pull requests run offline schema validation (`schemas/mod.schema.json` and `schemas/levimod.schema.json`), unit tests, and strict diff-only live + icon checks on changed mods.
-- The catalog publish workflow rechecks external feeds every **24 hours**, prunes 404/410 links from `catalog.json` only (never editing `mod.json`), freezes transient upstream failures, and skips GitHub Pages deployment when the catalog has not changed.
+- Limits: `32×32` to `1024×1024` (recommended `≤ 512×512`, square), max `1 MiB` (recommended `≤ 256 KiB`). Add `"shared_icon_ok": true` when multiple mods intentionally share author branding.
+- Hub normalization & security: during catalog builds, valid icons are decoded, stripped of metadata, resized to `≤ 512×512`, re-encoded to canonical WebP under `icons/<id>.webp` with `icon_sha256`, and checked for exact/near-duplicate hashes. Opt-in `--clamav` remains available for local scans only (not run in CI).
+- Pull requests run offline schema validation (`schemas/mod.schema.json` and `schemas/levimod.schema.json`), unit tests, a live 3-provider smoke check, and strict diff-only checks on changed mods.
+- The catalog publish workflow runs with `--keep-going` every **24 hours**, checks the newest release of every mod plus 50 rotating older asset URLs (`SWEEP_OLD_SLICE_LIMIT = 50`), prunes 404/410 links from `catalog.json` only (never editing `mod.json`), freezes transient upstream failures, and skips GitHub Pages deployment when the catalog has not changed.
 
 Local validation commands:
 
