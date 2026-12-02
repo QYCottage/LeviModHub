@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlparse
 from urllib.request import Request, urlopen
@@ -36,12 +36,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from icon_validator import (  # noqa: E402
+    ICON_NORMALIZE_MODES,
     LOCAL_ICON_EXTENSIONS,
     IconValidationResult,
     NormalizedIcon,
     dhash_distance,
     normalize_icon_bytes,
-    validate_icon_bytes,
     validate_icon_file,
     validate_icon_url,
 )
@@ -63,11 +63,32 @@ ROOT = SCRIPT_DIR.parent
 MODS_ROOT = ROOT / "mods"
 GITHUB_API = "https://api.github.com"
 MAX_METADATA_BYTES = 16 * 1024 * 1024
+MAX_ASSET_HASH_BYTES = 256 * 1024 * 1024
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 PER_MOD_DEADLINE_SECONDS = 45.0
 CHANGELOG_PREVIEW_LIMIT = 280
 DESCRIPTION_LIMIT = 1000
 SWEEP_OLD_SLICE_LIMIT = 50
+
+SeverityAction = Literal["note", "warn", "fail", "frozen", "unavailable"]
+
+# Centralized policy: daily warns/freezes and keeps going; PR (--strict) fails.
+SEVERITY_RULES: dict[str, tuple[SeverityAction, SeverityAction]] = {
+    "sha256_computed": ("warn", "warn"),
+    "sha256_missing": ("warn", "fail"),
+    "bad_manifest_or_value": ("warn", "fail"),
+    "repo_moved": ("warn", "fail"),
+    "repo_gone": ("unavailable", "fail"),
+    "network_error": ("frozen", "fail"),
+    "icon_cosmetic": ("note", "note"),
+    "icon_structural": ("warn", "fail"),
+}
+
+
+def severity(kind: str, strict: bool) -> SeverityAction:
+    """Return policy action ('note', 'warn', 'fail', 'frozen', 'unavailable') for kind."""
+    daily_action, strict_action = SEVERITY_RULES[kind]
+    return strict_action if strict else daily_action
 
 
 class ResourceNotFound(RuntimeError):
@@ -86,26 +107,22 @@ class RepositoryMovedError(RuntimeError):
     """GitHub repository redirected to a different owner/name."""
 
 
-class PolicyValidationError(ValueError):
-    """Hard policy violation (such as missing sha256 on direct downloads) that must not freeze."""
-
-
 class IconNormCache:
-    """Thread-safe cache reusing normalized icons across identical raw images in a build."""
+    """Thread-safe cache reusing normalized icons across identical (bytes, mode) pairs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._by_raw_sha256: dict[str, NormalizedIcon] = {}
+        self._cache: dict[tuple[str, str], NormalizedIcon] = {}
 
-    def get_or_normalize(self, raw_bytes: bytes) -> tuple[NormalizedIcon, bool]:
-        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+    def get_or_normalize(self, raw_bytes: bytes, mode: str) -> tuple[NormalizedIcon, bool]:
+        key = (hashlib.sha256(raw_bytes).hexdigest(), mode)
         with self._lock:
-            cached = self._by_raw_sha256.get(raw_sha)
+            cached = self._cache.get(key)
             if cached is not None:
                 return cached, True
-        norm = normalize_icon_bytes(raw_bytes)
+        norm = normalize_icon_bytes(raw_bytes, mode=mode)
         with self._lock:
-            existing = self._by_raw_sha256.setdefault(raw_sha, norm)
+            existing = self._cache.setdefault(key, norm)
             return existing, existing is not norm
 
 
@@ -114,9 +131,7 @@ def _default_hub_raw_base() -> str:
     if env_val:
         return env_val.rstrip("/")
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    if repo:
-        return f"https://raw.githubusercontent.com/{repo}/main"
-    return "https://raw.githubusercontent.com/QYCottage/LeviModHub/main"
+    return f"https://raw.githubusercontent.com/{repo}/main" if repo else "https://raw.githubusercontent.com/QYCottage/LeviModHub/main"
 
 
 def _default_hub_pages_base() -> str:
@@ -136,25 +151,25 @@ def _parse_retry_delay(
     ratelimit_remaining: Optional[str],
     ratelimit_reset: Optional[str],
 ) -> float:
-    base_delay = min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.5)
+    base = min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.5)
     if retry_after:
         raw = retry_after.strip()
         if raw.isdigit():
-            return min(15.0, max(base_delay, float(raw)))
+            return min(15.0, max(base, float(raw)))
         try:
             dt = parsedate_to_datetime(raw)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             delta = (dt - datetime.now(timezone.utc)).total_seconds()
             if delta > 0:
-                return min(15.0, max(base_delay, delta))
+                return min(15.0, max(base, delta))
         except (TypeError, ValueError):
             pass
     if ratelimit_remaining == "0" and ratelimit_reset and ratelimit_reset.isdigit():
         delta = float(ratelimit_reset) - time.time()
         if delta > 0:
-            return min(15.0, max(base_delay, delta))
-    return base_delay
+            return min(15.0, max(base, delta))
+    return base
 
 
 class HttpClient:
@@ -191,15 +206,71 @@ class HttpClient:
             return sem
 
     def _headers(self, url: str, accept: str, use_token: bool) -> dict[str, str]:
-        headers = {
-            "Accept": accept,
-            "User-Agent": "LeviModHub-catalog-builder",
-        }
-        host = (urlparse(url).hostname or "").lower()
-        if use_token and self.github_token and host == "api.github.com":
+        headers = {"Accept": accept, "User-Agent": "LeviModHub-catalog-builder"}
+        if use_token and self.github_token and (urlparse(url).hostname or "").lower() == "api.github.com":
             headers["Authorization"] = f"Bearer {self.github_token}"
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         return headers
+
+    def _stream_once(self, url: str, headers: dict[str, str], max_bytes: int) -> tuple[bytes, list[str]]:
+        """Execute one HTTP GET and return (body, redirect_urls), or raise typed HTTP/network error."""
+        if self._session is not None:
+            resp = self._session.get(url, headers=headers, timeout=self.timeout, stream=True)
+            try:
+                status = resp.status_code
+                if status in (404, 410):
+                    raise ResourceNotFound(url)
+                if status in TRANSIENT_HTTP_CODES or (
+                    status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0"
+                ):
+                    err = TransientHttpError(f"HTTP {status} for {url}: {resp.text[:200]}")
+                    err.retry_headers = (  # type: ignore[attr-defined]
+                        resp.headers.get("Retry-After"),
+                        resp.headers.get("X-RateLimit-Remaining"),
+                        resp.headers.get("X-RateLimit-Reset"),
+                    )
+                    raise err
+                if status >= 400:
+                    raise RuntimeError(f"HTTP {status} for {url}: {resp.text[:200]}")
+
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Payload exceeds {max_bytes} bytes: {url}")
+                    chunks.append(chunk)
+                redirects = [r.url for r in resp.history] + ([resp.url] if resp.history else [])
+                return b"".join(chunks), redirects
+            finally:
+                resp.close()
+
+        req = Request(url, headers=headers)
+        try:
+            with urlopen(req, timeout=self.timeout) as response:
+                data = response.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f"Payload exceeds {max_bytes} bytes: {url}")
+                final_url = response.geturl()
+                redirects = [url, final_url] if final_url and final_url != url else []
+                return data, redirects
+        except HTTPError as error:
+            if error.code in (404, 410):
+                raise ResourceNotFound(url) from error
+            detail = error.read().decode("utf-8", errors="replace")[:200]
+            if error.code in TRANSIENT_HTTP_CODES or (
+                error.code == 403 and error.headers.get("X-RateLimit-Remaining") == "0"
+            ):
+                err = TransientHttpError(f"HTTP {error.code} for {url}: {detail}")
+                err.retry_headers = (  # type: ignore[attr-defined]
+                    error.headers.get("Retry-After"),
+                    error.headers.get("X-RateLimit-Remaining"),
+                    error.headers.get("X-RateLimit-Reset"),
+                )
+                raise err from error
+            raise RuntimeError(f"HTTP {error.code} for {url}: {detail}") from error
 
     def get_bytes(
         self,
@@ -208,8 +279,8 @@ class HttpClient:
         accept: str = "application/vnd.github+json",
         use_token: bool = False,
         retry_log: Optional[list[str]] = None,
+        max_bytes: int = MAX_METADATA_BYTES,
     ) -> tuple[bytes, list[str]]:
-        """Fetch bytes with retries; returns (payload, redirect_urls)."""
         headers = self._headers(url, accept, use_token)
         sem = self._semaphore_for(url)
         last_error: Optional[Exception] = None
@@ -217,109 +288,33 @@ class HttpClient:
         for attempt in range(self.max_retries):
             try:
                 with sem:
-                    if self._session is not None:
-                        resp = self._session.get(
-                            url,
-                            headers=headers,
-                            timeout=self.timeout,
-                            stream=True,
-                        )
-                        status = resp.status_code
-                        if status in (404, 410):
-                            resp.close()
-                            raise ResourceNotFound(url)
-                        is_ratelimit = status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0"
-                        if status in TRANSIENT_HTTP_CODES or is_ratelimit:
-                            delay = _parse_retry_delay(
-                                attempt,
-                                resp.headers.get("Retry-After"),
-                                resp.headers.get("X-RateLimit-Remaining"),
-                                resp.headers.get("X-RateLimit-Reset"),
-                            )
-                            detail = resp.text[:200]
-                            resp.close()
-                            last_error = TransientHttpError(f"HTTP {status} for {url}: {detail}")
-                            if attempt < self.max_retries - 1:
-                                if retry_log is not None:
-                                    retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} (HTTP {status})")
-                                time.sleep(delay)
-                                continue
-                            raise last_error
-                        if status >= 400:
-                            detail = resp.text[:200]
-                            resp.close()
-                            raise RuntimeError(f"HTTP {status} for {url}: {detail}")
-
-                        chunks: list[bytes] = []
-                        total = 0
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if not chunk:
-                                continue
-                            total += len(chunk)
-                            if total > MAX_METADATA_BYTES:
-                                resp.close()
-                                raise ValueError(f"Metadata exceeds 16 MiB: {url}")
-                            chunks.append(chunk)
-                        redirects = [r.url for r in resp.history] + ([resp.url] if resp.history else [])
-                        resp.close()
-                        return b"".join(chunks), redirects
-
-                    # Stdlib fallback
-                    req = Request(url, headers=headers)
-                    with urlopen(req, timeout=self.timeout) as response:
-                        data = response.read(MAX_METADATA_BYTES + 1)
-                        if len(data) > MAX_METADATA_BYTES:
-                            raise ValueError(f"Metadata exceeds 16 MiB: {url}")
-                        final_url = response.geturl()
-                        redirects = [url, final_url] if final_url and final_url != url else []
-                        return data, redirects
-
-            except ResourceNotFound:
+                    return self._stream_once(url, headers, max_bytes)
+            except (ResourceNotFound, ValueError):
                 raise
-            except ValueError:
-                raise
-            except TransientHttpError:
-                raise
-            except HTTPError as error:
-                if error.code in (404, 410):
-                    raise ResourceNotFound(url) from error
-                detail = error.read().decode("utf-8", errors="replace")[:200]
-                is_transient = error.code in TRANSIENT_HTTP_CODES or (
-                    error.code == 403 and error.headers.get("X-RateLimit-Remaining") == "0"
-                )
-                if is_transient:
-                    last_error = TransientHttpError(f"HTTP {error.code} for {url}: {detail}")
-                    if attempt < self.max_retries - 1:
-                        delay = _parse_retry_delay(
-                            attempt,
-                            error.headers.get("Retry-After"),
-                            error.headers.get("X-RateLimit-Remaining"),
-                            error.headers.get("X-RateLimit-Reset"),
-                        )
-                        if retry_log is not None:
-                            retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} (HTTP {error.code})")
-                        time.sleep(delay)
-                        continue
-                    raise last_error from error
-                raise RuntimeError(f"HTTP {error.code} for {url}: {detail}") from error
-            except (URLError, TimeoutError, OSError) as error:
-                last_error = TransientHttpError(f"Network error for {url}: {error}")
+            except TransientHttpError as error:
+                last_error = error
+                retry_hdrs = getattr(error, "retry_headers", (None, None, None))
                 if attempt < self.max_retries - 1:
                     if retry_log is not None:
-                        retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} ({type(error).__name__})")
-                    time.sleep(_parse_retry_delay(attempt, None, None, None))
+                        retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url}")
+                    time.sleep(_parse_retry_delay(attempt, *retry_hdrs))
                     continue
-                raise last_error from error
+                raise
+            except (URLError, TimeoutError, OSError) as error:
+                last_error = TransientHttpError(f"Network error for {url}: {error}")
             except Exception as error:
                 if requests is not None and isinstance(error, requests.RequestException):
                     last_error = TransientHttpError(f"Network error for {url}: {error}")
-                    if attempt < self.max_retries - 1:
-                        if retry_log is not None:
-                            retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} ({type(error).__name__})")
-                        time.sleep(_parse_retry_delay(attempt, None, None, None))
-                        continue
-                    raise last_error from error
-                raise
+                else:
+                    raise
+
+            if attempt < self.max_retries - 1:
+                if retry_log is not None:
+                    retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url}")
+                time.sleep(_parse_retry_delay(attempt, None, None, None))
+            else:
+                assert last_error is not None
+                raise last_error
 
         raise TransientHttpError(f"Exhausted retries for {url}: {last_error}")
 
@@ -336,6 +331,52 @@ class HttpClient:
     def get_text(self, url: str, *, retry_log: Optional[list[str]] = None) -> str:
         raw, _ = self.get_bytes(url, accept="text/plain", retry_log=retry_log)
         return raw.decode("utf-8")
+
+    def compute_sha256(self, url: str, *, retry_log: Optional[list[str]] = None) -> str:
+        """Stream an asset over HTTPS and return its SHA-256 hex digest."""
+        headers = {"User-Agent": "LeviModHub-digest-hasher"}
+        sem = self._semaphore_for(url)
+        for attempt in range(self.max_retries):
+            try:
+                with sem:
+                    if self._session is not None:
+                        resp = self._session.get(url, headers=headers, timeout=self.timeout, stream=True)
+                        try:
+                            if resp.status_code in (404, 410):
+                                raise ResourceNotFound(url)
+                            if resp.status_code in TRANSIENT_HTTP_CODES:
+                                raise TransientHttpError(f"HTTP {resp.status_code} hashing {url}")
+                            if resp.status_code >= 400:
+                                raise RuntimeError(f"HTTP {resp.status_code} hashing {url}")
+                            hasher = hashlib.sha256()
+                            total = 0
+                            for chunk in resp.iter_content(chunk_size=65536):
+                                if not chunk:
+                                    continue
+                                total += len(chunk)
+                                if total > MAX_ASSET_HASH_BYTES:
+                                    raise ValueError(f"Asset exceeds {MAX_ASSET_HASH_BYTES} byte hash limit: {url}")
+                                hasher.update(chunk)
+                            return hasher.hexdigest()
+                        finally:
+                            resp.close()
+                    data, _ = self._stream_once(url, headers, MAX_ASSET_HASH_BYTES)
+                    return hashlib.sha256(data).hexdigest()
+            except (ResourceNotFound, ValueError):
+                raise
+            except (TransientHttpError, URLError, TimeoutError, OSError) as error:
+                if attempt < self.max_retries - 1:
+                    if retry_log is not None:
+                        retry_log.append(f"Retry {attempt + 1}/{self.max_retries} hashing {url}")
+                    time.sleep(_parse_retry_delay(attempt, None, None, None))
+                    continue
+                raise TransientHttpError(f"Could not hash {url}: {error}") from error
+            except Exception as error:
+                if requests is not None and isinstance(error, requests.RequestException) and attempt < self.max_retries - 1:
+                    time.sleep(_parse_retry_delay(attempt, None, None, None))
+                    continue
+                raise
+        raise TransientHttpError(f"Exhausted retries hashing {url}")
 
     def head_status(self, url: str) -> tuple[Optional[int], str]:
         """Check availability with HEAD (falling back to Range GET on 405)."""
@@ -358,8 +399,7 @@ class HttpClient:
                         status = resp.status_code
                         resp.close()
                     return status, ""
-                req = Request(url, headers=headers, method="HEAD")
-                with urlopen(req, timeout=15) as resp:
+                with urlopen(Request(url, headers=headers, method="HEAD"), timeout=15) as resp:
                     return resp.status, ""
         except HTTPError as error:
             return error.code, str(error.reason)
@@ -452,8 +492,7 @@ def normalize_changelog(value: Any, source: Any) -> str:
         return ""
     if not isinstance(value, str):
         raise ValueError(f"{source}: changelog must be text")
-    collapsed = " ".join(value.split())
-    return _truncate_text(collapsed, CHANGELOG_PREVIEW_LIMIT)
+    return _truncate_text(" ".join(value.split()), CHANGELOG_PREVIEW_LIMIT)
 
 
 def normalize_published_at(value: Any, source: Any) -> str:
@@ -600,7 +639,6 @@ def apply_optional_mod_metadata(
     if releases:
         target["latest_version"] = releases[0]["version"]
         target["updated_at"] = releases[0]["published_at"]
-
     if repository and not target.get("readme_url"):
         target["readme_url"] = f"https://github.com/{repository}#readme"
 
@@ -695,13 +733,77 @@ def _previous_sha256_by_url(previous_mod: Optional[dict[str, Any]]) -> dict[str,
     return mapping
 
 
+def _build_direct_asset(
+    download_url: str,
+    *,
+    name: Optional[str] = None,
+    label: Optional[str] = None,
+    abi: Optional[str] = None,
+    size: Any = None,
+    explicit_sha: Any = None,
+    prev_sha_map: Optional[dict[str, str]] = None,
+    http: Optional[HttpClient] = None,
+    strict: bool = False,
+    source: Any = "",
+    warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Build and validate a direct download asset, computing sha256 once when omitted."""
+    parsed_host = (urlparse(download_url).hostname or "").lower()
+    if parsed_host != "github.com" and warnings_out is not None:
+        warnings_out.append(f"{source}: direct download is hosted on {parsed_host or 'unknown'}, not github.com")
+
+    resolved_name = name.strip() if isinstance(name, str) and name.strip() else direct_asset_name(download_url)
+    if direct_extension(resolved_name) not in ALLOWED_DIRECT_EXTENSIONS:
+        raise ValueError(f"{source}: direct downloads must end in .levipack, .zip, .so, or .mcmod")
+
+    asset: dict[str, Any] = {"name": resolved_name, "download_url": download_url}
+    if isinstance(label, str) and label.strip():
+        asset["label"] = label.strip()
+
+    if isinstance(abi, str) and abi.strip() in ALLOWED_ABIS:
+        asset["abi"] = abi.strip()
+    else:
+        inferred = infer_abi_from_filename(resolved_name)
+        if inferred:
+            asset["abi"] = inferred
+
+    if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
+        asset["size"] = size
+
+    digest = normalize_digest(explicit_sha) or (prev_sha_map or {}).get(download_url)
+    if not digest and http is not None:
+        try:
+            digest = http.compute_sha256(download_url, retry_log=notes_out)
+            if severity("sha256_computed", strict) == "warn" and warnings_out is not None:
+                warnings_out.append(f"{source}: computed missing sha256 for {resolved_name}")
+        except Exception as error:
+            if severity("sha256_missing", strict) == "fail":
+                raise ValueError(f"{source}: direct downloads require a sha256 digest ({error})") from error
+            if warnings_out is not None:
+                warnings_out.append(f"{source}: could not compute sha256 for {resolved_name}: {error}")
+
+    if not digest and severity("sha256_missing", strict) == "fail":
+        raise ValueError(f"{source}: direct downloads require a sha256 digest")
+
+    if digest:
+        asset["sha256"] = digest
+    elif warnings_out is not None:
+        warnings_out.append(f"{source}: direct download {resolved_name} has no sha256 digest")
+
+    return asset
+
+
 def load_static_mod(
     data: dict[str, Any],
     source: Path,
     hub_raw_base: str,
+    http: Optional[HttpClient] = None,
     previous_mod: Optional[dict[str, Any]] = None,
     *,
+    strict: bool = False,
     warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": require_text(data, "id", source),
@@ -760,32 +862,21 @@ def load_static_mod(
             normalized["min_launcher_version"] = release["min_launcher_version"].strip()[:64]
 
         if download_type == "direct":
-            parsed_host = (urlparse(download_url).hostname or "").lower()
-            if parsed_host != "github.com" and warnings_out is not None:
-                warnings_out.append(
-                    f"{source}: direct download is hosted on {parsed_host or 'unknown'}, not github.com"
+            normalized["assets"] = [
+                _build_direct_asset(
+                    download_url,
+                    label=release.get("label"),
+                    abi=release.get("abi"),
+                    size=release.get("size"),
+                    explicit_sha=release.get("sha256"),
+                    prev_sha_map=prev_sha_map,
+                    http=http,
+                    strict=strict,
+                    source=source,
+                    warnings_out=warnings_out,
+                    notes_out=notes_out,
                 )
-            name = direct_asset_name(download_url)
-            if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
-                raise ValueError(f"{source}: direct downloads must end in .levipack, .zip, .so, or .mcmod")
-            asset: dict[str, Any] = {"name": name, "download_url": download_url}
-            if isinstance(release.get("label"), str) and release["label"].strip():
-                asset["label"] = release["label"].strip()
-            abi = release.get("abi")
-            if isinstance(abi, str) and abi.strip() in ALLOWED_ABIS:
-                asset["abi"] = abi.strip()
-            else:
-                inferred = infer_abi_from_filename(name)
-                if inferred:
-                    asset["abi"] = inferred
-            size = release.get("size")
-            if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
-                asset["size"] = size
-            digest = normalize_digest(release.get("sha256"))
-            if not digest:
-                raise ValueError(f"{source}: direct downloads require a sha256 digest")
-            asset["sha256"] = digest
-            normalized["assets"] = [asset]
+            ]
         else:
             normalized["download_url"] = download_url
 
@@ -841,12 +932,9 @@ def collect_release_assets(
         entry: dict[str, Any] = {"name": name, "download_url": url}
         if name in labels:
             entry["label"] = labels[name]
-        if name in abis:
-            entry["abi"] = abis[name]
-        else:
-            inferred = infer_abi_from_filename(name)
-            if inferred:
-                entry["abi"] = inferred
+        abi = abis.get(name) or infer_abi_from_filename(name)
+        if abi:
+            entry["abi"] = abi
         size = asset.get("size")
         if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
             entry["size"] = size
@@ -860,9 +948,7 @@ def collect_release_assets(
 
 def _has_candidate_direct_asset(release: dict[str, Any]) -> bool:
     assets = release.get("assets")
-    if not isinstance(assets, list):
-        return False
-    return any(
+    return isinstance(assets, list) and any(
         isinstance(asset, dict)
         and isinstance(asset.get("name"), str)
         and direct_extension(asset["name"].strip()) in ALLOWED_DIRECT_EXTENSIONS
@@ -882,10 +968,8 @@ def build_mod_info_from_sources(
     hub_raw_base: str = "",
     is_url_provider: bool = False,
 ) -> dict[str, Any]:
-    if manifest:
-        manifest_id = require_text(manifest, "id", source)
-        if manifest_id != registration["id"]:
-            raise ValueError(f"{source}: id must be {registration['id']}")
+    if manifest and require_text(manifest, "id", source) != registration["id"]:
+        raise ValueError(f"{source}: id must be {registration['id']}")
 
     override_mode, custom_info = extract_registration_overrides(registration)
     manifest_info = manifest.get("info") if manifest else {}
@@ -949,8 +1033,7 @@ def build_mod_info_from_sources(
 def _version_from_tag(tag: str, prefix: str) -> Optional[str]:
     if not tag.startswith(prefix):
         return None
-    version = tag[len(prefix) :].strip()
-    return version or None
+    return tag[len(prefix) :].strip() or None
 
 
 def _collect_fallback_refs(registration: dict[str, Any]) -> list[str]:
@@ -992,11 +1075,11 @@ def _load_remote_manifest(
 def _build_cached_release_index(previous_mod: Optional[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
     if not isinstance(previous_mod, dict):
         return {}
-    index: dict[tuple[str, str], dict[str, Any]] = {}
-    for rel in previous_mod.get("releases", []) or []:
-        if isinstance(rel, dict) and isinstance(rel.get("version"), str) and isinstance(rel.get("published_at"), str):
-            index[(rel["version"], rel["published_at"])] = rel
-    return index
+    return {
+        (rel["version"], rel["published_at"]): rel
+        for rel in (previous_mod.get("releases") or [])
+        if isinstance(rel, dict) and isinstance(rel.get("version"), str) and isinstance(rel.get("published_at"), str)
+    }
 
 
 def load_github_mod(
@@ -1066,13 +1149,11 @@ def load_github_mod(
             moved_repo = repo_meta.get("full_name") if isinstance(repo_meta, dict) else None
             if isinstance(moved_repo, str) and moved_repo.lower() != repository.lower():
                 msg = f"Repository {repository} moved to {moved_repo}; update repository in mod.json"
-                if strict:
+                if severity("repo_moved", strict) == "fail":
                     raise RepositoryMovedError(msg)
                 warnings_out.append(msg)
                 effective_repository = moved_repo
-        except RepositoryMovedError:
-            raise
-        except TransientHttpError:
+        except (RepositoryMovedError, TransientHttpError):
             raise
         except Exception:
             pass
@@ -1235,10 +1316,7 @@ def load_github_mod(
 
     if manifest_mode == "tag_then_fallback" and len(candidates) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
-            futures = [
-                pool.submit(_process_candidate, idx, rel, tag, ver)
-                for idx, (rel, tag, ver) in enumerate(candidates)
-            ]
+            futures = [pool.submit(_process_candidate, idx, rel, tag, ver) for idx, (rel, tag, ver) in enumerate(candidates)]
             processed = [f.result() for f in futures]
     else:
         processed = [_process_candidate(idx, rel, tag, ver) for idx, (rel, tag, ver) in enumerate(candidates)]
@@ -1266,12 +1344,7 @@ def load_github_mod(
     extra = catalog_mod.pop("_extra_info", {})
     catalog_mod["releases"] = catalog_releases
     apply_optional_mod_metadata(
-        catalog_mod,
-        extra,
-        registration,
-        source,
-        catalog_releases,
-        repository=effective_repository,
+        catalog_mod, extra, registration, source, catalog_releases, repository=effective_repository
     )
     return catalog_mod, used_cache and len(catalog_releases) > 1
 
@@ -1281,7 +1354,10 @@ def _release_from_url_manifest(
     metadata_url: str,
     prev_sha_map: Optional[dict[str, str]] = None,
     *,
+    http: Optional[HttpClient] = None,
+    strict: bool = False,
     warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     version = require_text(manifest, "version", metadata_url, max_len=64)
     minecraft_versions = normalize_minecraft_versions(manifest.get("minecraft_versions"), metadata_url)
@@ -1323,32 +1399,22 @@ def _release_from_url_manifest(
         rel["min_launcher_version"] = manifest["min_launcher_version"].strip()[:64]
 
     if download_type == "direct":
-        parsed_host = (urlparse(download_url).hostname or "").lower()
-        if parsed_host != "github.com" and warnings_out is not None:
-            warnings_out.append(
-                f"{metadata_url}: direct download is hosted on {parsed_host or 'unknown'}, not github.com"
+        rel["assets"] = [
+            _build_direct_asset(
+                download_url,
+                name=download.get("name"),
+                label=download.get("label"),
+                abi=download.get("abi"),
+                size=download.get("size"),
+                explicit_sha=download.get("sha256"),
+                prev_sha_map=prev_sha_map,
+                http=http,
+                strict=strict,
+                source=metadata_url,
+                warnings_out=warnings_out,
+                notes_out=notes_out,
             )
-        name = download.get("name")
-        name = name.strip() if isinstance(name, str) and name.strip() else direct_asset_name(download_url)
-        if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
-            raise ValueError(f"{metadata_url}: direct download name must end in .levipack, .zip, .so, or .mcmod")
-        asset: dict[str, Any] = {"name": name, "download_url": download_url}
-        if isinstance(download.get("label"), str) and download["label"].strip():
-            asset["label"] = download["label"].strip()
-        if isinstance(download.get("abi"), str) and download["abi"].strip() in ALLOWED_ABIS:
-            asset["abi"] = download["abi"].strip()
-        else:
-            inferred = infer_abi_from_filename(name)
-            if inferred:
-                asset["abi"] = inferred
-        size = download.get("size")
-        if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
-            asset["size"] = size
-        digest = normalize_digest(download.get("sha256"))
-        if not digest:
-            raise PolicyValidationError(f"{metadata_url}: direct downloads require a sha256 digest")
-        asset["sha256"] = digest
-        rel["assets"] = [asset]
+        ]
     else:
         rel["download_url"] = download_url
 
@@ -1392,22 +1458,22 @@ def load_url_mod(
     seen_versions: set[str] = set()
 
     inline_releases = manifest.get("releases")
-    if isinstance(inline_releases, list) and inline_releases:
-        for item in inline_releases:
-            rel = _release_from_url_manifest(item, metadata_url, prev_sha_map, warnings_out=warnings_out)
-            if rel["version"] not in seen_versions:
-                releases.append(rel)
-                seen_versions.add(rel["version"])
-    else:
-        current_rel = _release_from_url_manifest(manifest, metadata_url, prev_sha_map, warnings_out=warnings_out)
-        releases.append(current_rel)
-        seen_versions.add(current_rel["version"])
+    items = inline_releases if isinstance(inline_releases, list) and inline_releases else [manifest]
+    for item in items:
+        rel = _release_from_url_manifest(
+            item, metadata_url, prev_sha_map, http=http, strict=strict, warnings_out=warnings_out, notes_out=notes_out
+        )
+        if rel["version"] not in seen_versions:
+            releases.append(rel)
+            seen_versions.add(rel["version"])
 
     hist_urls = [u for u in history if u != metadata_url][: max(0, max_releases - len(releases))]
     if hist_urls:
         def _fetch_hist(u: str):
             m = _load_remote_manifest(http, u, u, strict=strict, retry_log=notes_out)
-            return u, _release_from_url_manifest(m, u, prev_sha_map, warnings_out=warnings_out)
+            return u, _release_from_url_manifest(
+                m, u, prev_sha_map, http=http, strict=strict, warnings_out=warnings_out, notes_out=notes_out
+            )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(hist_urls))) as pool:
             futs = {pool.submit(_fetch_hist, u): u for u in hist_urls}
@@ -1458,17 +1524,19 @@ def _process_mod_icon(
     source: Path,
     report: ModReport,
     *,
+    strict: bool,
     validate_icons: bool,
     normalize_icons: bool,
+    icon_normalize_mode: str,
     icons_staging_dir: Optional[Path],
     hub_pages_base: str,
-    previous_mod: Optional[dict[str, Any]] = None,
-    icon_cache: Optional[IconNormCache] = None,
+    previous_mod: Optional[dict[str, Any]],
+    icon_cache: Optional[IconNormCache],
     run_clamav: bool,
     require_clamav: bool,
     require_pillow: bool,
 ) -> Optional[tuple[str, str]]:
-    """Validate and optionally normalize icon; returns (sha256, dhash) when normalized."""
+    """Validate and optionally normalize icon using centralized severity policy."""
     local_icon = find_local_icon(source.parent)
     has_remote = isinstance(mod.get("icon_url"), str) and bool(mod["icon_url"])
     if local_icon is None and not has_remote:
@@ -1478,24 +1546,14 @@ def _process_mod_icon(
     if not validate_icons and not normalize_icons:
         return None
 
-    icon_res: Optional[IconValidationResult] = None
     if local_icon is not None:
         icon_res = validate_icon_file(
-            local_icon,
-            run_clamav=run_clamav,
-            require_clamav=require_clamav,
-            require_pillow=require_pillow,
+            local_icon, run_clamav=run_clamav, require_clamav=require_clamav, require_pillow=require_pillow
         )
-    elif has_remote:
+    else:
         icon_res = validate_icon_url(
-            mod["icon_url"],
-            run_clamav=run_clamav,
-            require_clamav=require_clamav,
-            require_pillow=require_pillow,
+            mod["icon_url"], run_clamav=run_clamav, require_clamav=require_clamav, require_pillow=require_pillow
         )
-
-    if icon_res is None:
-        return None
 
     dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else "?"
     fmt = icon_res.detected_format or "?"
@@ -1503,8 +1561,9 @@ def _process_mod_icon(
     report.notes.extend(icon_res.notes)
     report.warnings.extend(icon_res.warnings)
 
+    icon_strict = strict or validate_icons
     if not icon_res.ok:
-        if validate_icons:
+        if severity("icon_structural", icon_strict) == "fail":
             report.errors.extend(icon_res.errors)
             report.status = "error"
         else:
@@ -1514,20 +1573,25 @@ def _process_mod_icon(
     if normalize_icons and icons_staging_dir is not None and icon_res.raw_bytes is not None:
         try:
             if icon_cache is not None:
-                norm, cache_hit = icon_cache.get_or_normalize(icon_res.raw_bytes)
+                norm, cache_hit = icon_cache.get_or_normalize(icon_res.raw_bytes, icon_normalize_mode)
             else:
-                norm, cache_hit = normalize_icon_bytes(icon_res.raw_bytes), False
+                norm, cache_hit = normalize_icon_bytes(icon_res.raw_bytes, mode=icon_normalize_mode), False
             icons_staging_dir.mkdir(parents=True, exist_ok=True)
             icon_filename = f"{mod['id']}.{norm.ext}"
             (icons_staging_dir / icon_filename).write_bytes(norm.data)
             mod["icon_url"] = f"{hub_pages_base}/icons/{icon_filename}"
             mod["icon_sha256"] = norm.sha256
             prev_same = isinstance(previous_mod, dict) and previous_mod.get("icon_sha256") == norm.sha256
-            tag_label = "reused" if (cache_hit or prev_same) else "normalized"
+            tag_label = "reused" if (cache_hit or prev_same) else ("preserved" if icon_normalize_mode == "preserve" else "normalized")
             report.icon_summary = f"{norm.fmt} {norm.width}x{norm.height} ({tag_label})"
             return norm.sha256, norm.dhash
         except Exception as error:
-            report.notes.append(f"Icon normalization skipped: {error}")
+            if severity("icon_structural", icon_strict) == "fail":
+                report.errors.append(str(error))
+                report.status = "error"
+            else:
+                report.warnings.append(str(error))
+            return None
 
     return None
 
@@ -1542,12 +1606,10 @@ def load_previous_catalog(http: HttpClient, fallback_url: str) -> tuple[dict[str
         return {}, None
     if not isinstance(data, dict) or not isinstance(data.get("mods"), list):
         return {}, None
-    mods_map = {
-        mod.get("id"): mod
-        for mod in data["mods"]
-        if isinstance(mod, dict) and isinstance(mod.get("id"), str)
-    }
-    return mods_map, data
+    return (
+        {mod["id"]: mod for mod in data["mods"] if isinstance(mod, dict) and isinstance(mod.get("id"), str)},
+        data,
+    )
 
 
 def load_verified_cache(http: HttpClient, verified_url: str) -> dict[str, str]:
@@ -1556,9 +1618,7 @@ def load_verified_cache(http: HttpClient, verified_url: str) -> dict[str, str]:
     try:
         data, _ = http.get_json(verified_url)
         if isinstance(data, dict) and isinstance(data.get("urls"), dict):
-            return {
-                k: v for k, v in data["urls"].items() if isinstance(k, str) and isinstance(v, str)
-            }
+            return {k: v for k, v in data["urls"].items() if isinstance(k, str) and isinstance(v, str)}
     except Exception:
         pass
     return {}
@@ -1574,31 +1634,23 @@ def sweep_dead_links(
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     updated_verified = dict(verified_urls)
 
-    # Collect URLs to check: all newest release URLs + up to SWEEP_OLD_SLICE_LIMIT oldest-verified URLs
     newest_urls: set[str] = set()
     older_candidates: list[tuple[str, str]] = []
-
     for mod in mods:
-        releases = mod.get("releases") or []
-        for idx, rel in enumerate(releases):
-            rel_urls: list[str] = []
-            if rel.get("download_type") == "direct":
-                for asset in rel.get("assets") or []:
-                    if isinstance(asset.get("download_url"), str):
-                        rel_urls.append(asset["download_url"])
-            elif isinstance(rel.get("download_url"), str):
-                rel_urls.append(rel["download_url"])
-
-            for u in rel_urls:
+        for idx, rel in enumerate(mod.get("releases") or []):
+            urls = (
+                [a["download_url"] for a in (rel.get("assets") or []) if isinstance(a.get("download_url"), str)]
+                if rel.get("download_type") == "direct"
+                else ([rel["download_url"]] if isinstance(rel.get("download_url"), str) else [])
+            )
+            for u in urls:
                 if idx == 0:
                     newest_urls.add(u)
                 else:
                     older_candidates.append((updated_verified.get(u, ""), u))
 
     older_candidates.sort(key=lambda item: item[0])
-    to_check = set(newest_urls)
-    for _, u in older_candidates[:SWEEP_OLD_SLICE_LIMIT]:
-        to_check.add(u)
+    to_check = set(newest_urls) | {u for _, u in older_candidates[:SWEEP_OLD_SLICE_LIMIT]}
 
     results: dict[str, tuple[Optional[int], str]] = {}
     if to_check:
@@ -1627,35 +1679,32 @@ def sweep_dead_links(
 
         for rel in mod.get("releases") or []:
             if rel.get("download_type") == "direct":
-                kept_assets = [
-                    a for a in (rel.get("assets") or []) if a.get("download_url") not in dead_urls
-                ]
+                kept_assets = [a for a in (rel.get("assets") or []) if a.get("download_url") not in dead_urls]
                 if kept_assets:
-                    new_rel = dict(rel)
-                    new_rel["assets"] = kept_assets
-                    kept_releases.append(new_rel)
+                    kept_releases.append({**rel, "assets": kept_assets})
                 else:
                     dropped_count += 1
+            elif rel.get("download_url") in dead_urls:
+                dropped_count += 1
             else:
-                if rel.get("download_url") in dead_urls:
-                    dropped_count += 1
-                else:
-                    kept_releases.append(rel)
+                kept_releases.append(rel)
 
         if dropped_count and rep:
             rep.notes.append(f"Pruned {dropped_count} release(s) with 404/410 links")
 
         if kept_releases:
-            new_mod = dict(mod)
-            new_mod["releases"] = kept_releases
-            new_mod["latest_version"] = kept_releases[0]["version"]
-            new_mod["updated_at"] = kept_releases[0]["published_at"]
-            surviving_mods.append(new_mod)
-        else:
-            if rep:
-                rep.status = "unavailable"
-                rep.releases_count = 0
-                rep.warnings.append("All releases returned 404/410; omitted from catalog")
+            surviving_mods.append(
+                {
+                    **mod,
+                    "releases": kept_releases,
+                    "latest_version": kept_releases[0]["version"],
+                    "updated_at": kept_releases[0]["published_at"],
+                }
+            )
+        elif rep:
+            rep.status = "unavailable"
+            rep.releases_count = 0
+            rep.warnings.append("All releases returned 404/410; omitted from catalog")
 
     print(f"Link sweep: {len(to_check)} checked, {len(dead_urls)} dead, {len(updated_verified)} verified in total")
     return surviving_mods, updated_verified
@@ -1676,7 +1725,6 @@ def detect_changed_mods(base_ref: str) -> tuple[bool, set[str], set[str]]:
     full_rebuild = False
     changed: set[str] = set()
     removed: set[str] = set()
-
     for line in proc.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) < 2:
@@ -1684,11 +1732,7 @@ def detect_changed_mods(base_ref: str) -> tuple[bool, set[str], set[str]]:
         status = parts[0]
         for rel_path in parts[1:]:
             norm = rel_path.replace("\\", "/")
-            if (
-                norm.startswith("scripts/")
-                or norm.startswith("schemas/")
-                or norm.startswith(".github/workflows/")
-            ):
+            if norm.startswith(("scripts/", "schemas/", ".github/workflows/")):
                 full_rebuild = True
             elif norm.startswith("mods/"):
                 segments = norm.split("/")
@@ -1737,13 +1781,28 @@ def process_single_mod(
         report.note = "disabled"
         return None, report, None
 
+    icon_normalize_mode = data.get("icon_normalize", "webp-lossless")
+    if icon_normalize_mode not in ICON_NORMALIZE_MODES:
+        report.status = "error"
+        report.errors.append(f"{source}: invalid icon_normalize {icon_normalize_mode!r}")
+        return None, report, None
+
     provider = str(data.get("provider", "static")).strip().lower()
     report.provider = provider
     previous = previous_mods.get(mod_id)
 
     try:
         if provider == "static":
-            mod = load_static_mod(data, source, hub_raw_base, previous, warnings_out=report.warnings)
+            mod = load_static_mod(
+                data,
+                source,
+                hub_raw_base,
+                http,
+                previous,
+                strict=strict,
+                warnings_out=report.warnings,
+                notes_out=report.notes,
+            )
             report.status = "ok"
         elif provider == "github":
             mod, used_cache = load_github_mod(
@@ -1772,27 +1831,47 @@ def process_single_mod(
             report.status = "ok"
         else:
             raise ValueError(f"{source}: provider must be static, github, or url")
-    except (RepositoryNotFoundError, RepositoryMovedError, PolicyValidationError) as error:
-        if keep_going:
+    except RepositoryNotFoundError as error:
+        action = severity("repo_gone", strict)
+        if action == "unavailable" and keep_going:
             report.status = "unavailable"
-            report.notes.append(str(error))
+            report.warnings.append(str(error))
+        elif action == "unavailable":
+            report.status = "error"
+            report.errors.append(str(error))
         else:
             report.status = "error"
             report.errors.append(str(error))
         return None, report, None
-    except Exception as error:
-        if previous is not None and not strict:
+    except TransientHttpError as error:
+        action = severity("network_error", strict)
+        if action == "frozen" and previous is not None:
             mod = dict(previous)
             pinned_ver = (mod.get("releases") or [{}])[0].get("version", "?")
             report.status = "frozen"
             report.warnings.append(f"{error}; frozen at v{pinned_ver}")
+        elif keep_going and not strict:
+            report.status = "unavailable"
+            report.warnings.append(str(error))
+            return None, report, None
         else:
-            if keep_going:
-                report.status = "unavailable"
-                report.notes.append(str(error))
-            else:
-                report.status = "error"
-                report.errors.append(str(error))
+            report.status = "error"
+            report.errors.append(str(error))
+            return None, report, None
+    except Exception as error:
+        action = severity("bad_manifest_or_value", strict)
+        if action == "warn" and previous is not None:
+            mod = dict(previous)
+            pinned_ver = (mod.get("releases") or [{}])[0].get("version", "?")
+            report.status = "frozen"
+            report.warnings.append(f"{error}; frozen at v{pinned_ver}")
+        elif action == "warn" and keep_going:
+            report.status = "unavailable"
+            report.warnings.append(str(error))
+            return None, report, None
+        else:
+            report.status = "error"
+            report.errors.append(str(error))
             return None, report, None
 
     mod = _apply_legacy_names(mod, previous_mods)
@@ -1800,13 +1879,19 @@ def process_single_mod(
     if mod.get("releases"):
         report.latest_version = str(mod["releases"][0].get("version", ""))
 
-    staging_target = icons_staging_dir if icons_staging_dir is not None else (output_dir / "icons" if output_dir is not None else None)
+    staging_target = (
+        icons_staging_dir
+        if icons_staging_dir is not None
+        else (output_dir / "icons" if output_dir is not None else None)
+    )
     icon_hashes = _process_mod_icon(
         mod,
         source,
         report,
+        strict=strict,
         validate_icons=validate_icons,
         normalize_icons=normalize_icons,
+        icon_normalize_mode=icon_normalize_mode,
         icons_staging_dir=staging_target,
         hub_pages_base=hub_pages_base,
         previous_mod=previous,
@@ -1829,38 +1914,28 @@ def flag_duplicate_icons(
     *,
     shared_icon_ok_ids: Optional[set[str]] = None,
 ) -> None:
-    """Warn when distinct mod IDs share identical or near-identical icons (impersonation signal)."""
+    """Warn when distinct mod IDs share identical or near-identical icons."""
     allowed = shared_icon_ok_ids or set()
     by_sha: dict[str, list[str]] = {}
     items = sorted(icon_records.items())
     for mod_id, (sha, _) in items:
         by_sha.setdefault(sha, []).append(mod_id)
 
-    for sha, ids in by_sha.items():
-        if len(ids) > 1:
-            if all(mid in allowed for mid in ids):
-                continue
+    for _, ids in by_sha.items():
+        if len(ids) > 1 and not all(mid in allowed for mid in ids):
             joined = ", ".join(ids)
-            for mod_id in ids:
-                if mod_id in allowed:
-                    continue
-                rep = reports_by_id.get(mod_id)
-                if rep:
-                    rep.warnings.append(f"Icon matches exact SHA-256 of other mod(s): {joined}")
+            for mid in ids:
+                if mid not in allowed and mid in reports_by_id:
+                    reports_by_id[mid].warnings.append(f"Icon matches exact SHA-256 of other mod(s): {joined}")
 
     for idx, (id_a, (sha_a, dhash_a)) in enumerate(items):
         for id_b, (sha_b, dhash_b) in items[idx + 1 :]:
-            if sha_a == sha_b:
-                continue
-            if id_a in allowed and id_b in allowed:
+            if sha_a == sha_b or (id_a in allowed and id_b in allowed):
                 continue
             if dhash_distance(dhash_a, dhash_b) <= 4:
                 for mid, other in ((id_a, id_b), (id_b, id_a)):
-                    if mid in allowed:
-                        continue
-                    rep = reports_by_id.get(mid)
-                    if rep:
-                        rep.warnings.append(f"Icon visually matches '{other}' (near-duplicate dHash)")
+                    if mid not in allowed and mid in reports_by_id:
+                        reports_by_id[mid].warnings.append(f"Icon visually matches '{other}' (near-duplicate dHash)")
 
 
 def semantic_catalog_digest(mods: list[dict[str, Any]]) -> str:
@@ -1926,16 +2001,95 @@ def render_markdown_summary(
     return "\n".join(lines) + "\n"
 
 
+def _select_sources(args: argparse.Namespace) -> tuple[list[Path], list[Path], list[ModReport]]:
+    all_sources = sorted(MODS_ROOT.glob("*/mod.json"))
+    extra_reports: list[ModReport] = []
+    if args.mods:
+        wanted = {m.strip() for m in args.mods.split(",") if m.strip()}
+        return all_sources, [s for s in all_sources if s.parent.name in wanted], extra_reports
+    if args.changed_base:
+        full_rebuild, changed_ids, removed_ids = detect_changed_mods(args.changed_base)
+        for rid in sorted(removed_ids):
+            extra_reports.append(
+                ModReport(mod_id=rid, source=MODS_ROOT / rid / "mod.json", provider="-", status="removed", note="deleted in PR")
+            )
+        if not full_rebuild or args.only_changed_mods:
+            selected = [s for s in all_sources if s.parent.name in changed_ids]
+            for s in all_sources:
+                if s.parent.name not in changed_ids:
+                    extra_reports.append(
+                        ModReport(mod_id=s.parent.name, source=s, provider="-", status="skipped", note="unchanged in PR")
+                    )
+            return all_sources, selected, extra_reports
+    return all_sources, all_sources, extra_reports
+
+
+def _write_outputs(
+    args: argparse.Namespace,
+    mods: list[dict[str, Any]],
+    previous_catalog: Optional[dict[str, Any]],
+    staging_icons_dir: Optional[Path],
+    verified_urls: dict[str, str],
+) -> tuple[int, bool]:
+    ids = [mod["id"] for mod in mods]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Duplicate mod id")
+
+    mods.sort(key=lambda mod: mod["name"].casefold())
+    new_digest = semantic_catalog_digest(mods)
+    changed = (
+        new_digest != semantic_catalog_digest(previous_catalog["mods"])
+        if previous_catalog and isinstance(previous_catalog.get("mods"), list)
+        else True
+    )
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {"schema_version": 2, "generated_at": generated_at, "mods": mods}
+    serialized = (
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        if args.pretty
+        else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    )
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    out_path = args.output_dir / "catalog.json"
+    out_path.write_text(serialized, encoding="utf-8")
+    catalog_size = out_path.stat().st_size
+
+    if staging_icons_dir is not None and staging_icons_dir.exists():
+        final_icons_dir = args.output_dir / "icons"
+        if final_icons_dir.exists():
+            shutil.rmtree(final_icons_dir)
+        os.replace(staging_icons_dir, final_icons_dir)
+
+    (args.output_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "generated_at": generated_at,
+                "mod_count": len(mods),
+                "sha256": new_digest,
+                "changed": changed,
+                "size_bytes": catalog_size,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    if args.sweep_links:
+        (args.output_dir / "verified.json").write_text(
+            json.dumps({"updated_at": generated_at, "urls": verified_urls}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+    return catalog_size, changed
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build and validate the LeviModHub catalog.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--pretty", action="store_true", help="Write indented catalog.json instead of minified JSON.")
-    parser.add_argument("--strict", action="store_true", help="Fail instead of falling back on transient errors.")
-    parser.add_argument(
-        "--keep-going",
-        action="store_true",
-        help="Publish the mods that built and mark permanent failures unavailable instead of failing the run.",
-    )
+    parser.add_argument("--strict", action="store_true", help="Fail instead of warning/freezing on errors.")
+    parser.add_argument("--keep-going", action="store_true", help="Mark permanent failures unavailable instead of failing.")
     parser.add_argument("--check-only", action="store_true", help="Validate mods without writing dist/catalog.json.")
     parser.add_argument("--changed-base", default="", help="Only build/validate mods changed relative to git ref.")
     parser.add_argument("--only-changed-mods", action="store_true", help="With --changed-base, check only changed mods.")
@@ -1944,68 +2098,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-fallback", action="store_true", help="Skip fetching CATALOG_FALLBACK_URL.")
     parser.add_argument("--validate-icons", action="store_true", help="Validate local and remote mod icons.")
     parser.add_argument("--normalize-icons", action="store_true", help="Re-encode icons to dist/icons/ and add icon_sha256.")
-    parser.add_argument("--sweep-links", action="store_true", help="HEAD-check release links and prune 404/410 entries in catalog.")
+    parser.add_argument("--sweep-links", action="store_true", help="HEAD-check release links and prune 404/410 entries.")
     parser.add_argument("--clamav", action="store_true", help="Run opt-in ClamAV scan when validating icons.")
     parser.add_argument("--require-clamav", action="store_true", help="Fail if clamscan is unavailable during icon checks.")
     parser.add_argument("--require-pillow", action="store_true", help="Fail if Pillow is missing during icon checks.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent mod fetch workers.")
-    parser.add_argument("--summary-file", type=Path, default=None, help="Path for Markdown summary (defaults to GITHUB_STEP_SUMMARY).")
+    parser.add_argument("--summary-file", type=Path, default=None, help="Markdown summary path.")
     parser.add_argument("--github-annotations", action="store_true", help="Emit GitHub ::warning:: and ::error:: lines.")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     fallback_url = "" if args.no_fallback else os.environ.get("CATALOG_FALLBACK_URL", "").strip()
     hub_raw_base = _default_hub_raw_base()
     hub_pages_base = _default_hub_pages_base()
 
-    http = HttpClient(github_token=github_token)
+    http = HttpClient(github_token=os.environ.get("GITHUB_TOKEN", "").strip())
     try:
-        all_sources = sorted(MODS_ROOT.glob("*/mod.json"))
-        selected_sources = all_sources
-        extra_reports: list[ModReport] = []
-
-        if args.mods:
-            wanted = {m.strip() for m in args.mods.split(",") if m.strip()}
-            selected_sources = [s for s in all_sources if s.parent.name in wanted]
-        elif args.changed_base:
-            full_rebuild, changed_ids, removed_ids = detect_changed_mods(args.changed_base)
-            for rid in sorted(removed_ids):
-                extra_reports.append(
-                    ModReport(
-                        mod_id=rid,
-                        source=MODS_ROOT / rid / "mod.json",
-                        provider="-",
-                        status="removed",
-                        note="deleted in PR",
-                    )
-                )
-            if not full_rebuild or args.only_changed_mods:
-                selected_sources = [s for s in all_sources if s.parent.name in changed_ids]
-                for s in all_sources:
-                    if s.parent.name not in changed_ids:
-                        extra_reports.append(
-                            ModReport(
-                                mod_id=s.parent.name,
-                                source=s,
-                                provider="-",
-                                status="skipped",
-                                note="unchanged in PR",
-                            )
-                        )
-
-        is_partial = len(selected_sources) != len(all_sources)
-        if is_partial and not args.check_only:
+        all_sources, selected_sources, extra_reports = _select_sources(args)
+        if len(selected_sources) != len(all_sources) and not args.check_only:
             print("Refusing to write partial catalog when filtering mods; pass --check-only", file=sys.stderr)
             return 2
 
         previous_mods, previous_catalog = load_previous_catalog(http, fallback_url)
         verified_urls: dict[str, str] = {}
         if args.sweep_links and fallback_url and not args.check_only:
-            verified_url = fallback_url.rsplit("/", 1)[0] + "/verified.json"
-            verified_urls = load_verified_cache(http, verified_url)
+            verified_urls = load_verified_cache(http, fallback_url.rsplit("/", 1)[0] + "/verified.json")
 
         shared_icon_ok_ids: set[str] = set()
         for src in selected_sources:
@@ -2056,14 +2175,13 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         mod, rep, icon_hashes = future.result()
                     except Exception as error:
+                        mod, icon_hashes = None, None
                         rep = ModReport(
                             mod_id=src.parent.name,
                             source=src,
                             status="error",
                             errors=[f"Unhandled worker error: {error}"],
                         )
-                        mod = None
-                        icon_hashes = None
                     reports.append(rep)
                     if mod is not None:
                         mods.append(mod)
@@ -2082,65 +2200,13 @@ def main(argv: list[str] | None = None) -> int:
             mods, verified_urls = sweep_dead_links(mods, reports_by_id, http, verified_urls)
 
         reports.sort(key=lambda r: r.mod_id)
-
         if args.github_annotations or os.environ.get("GITHUB_ACTIONS") == "true":
             emit_github_annotations(reports)
 
         catalog_size: Optional[int] = None
         changed: Optional[bool] = None
-
         if not errors and not args.check_only:
-            ids = [mod["id"] for mod in mods]
-            if len(ids) != len(set(ids)):
-                raise ValueError("Duplicate mod id")
-
-            mods.sort(key=lambda mod: mod["name"].casefold())
-            new_digest = semantic_catalog_digest(mods)
-            if previous_catalog and isinstance(previous_catalog.get("mods"), list):
-                prev_digest = semantic_catalog_digest(previous_catalog["mods"])
-                changed = new_digest != prev_digest
-            else:
-                changed = True
-
-            generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            catalog_payload = {
-                "schema_version": 2,
-                "generated_at": generated_at,
-                "mods": mods,
-            }
-            if args.pretty:
-                serialized = json.dumps(catalog_payload, indent=2, ensure_ascii=False) + "\n"
-            else:
-                serialized = json.dumps(catalog_payload, separators=(",", ":"), ensure_ascii=False)
-
-            args.output_dir.mkdir(parents=True, exist_ok=True)
-            out_path = args.output_dir / "catalog.json"
-            out_path.write_text(serialized, encoding="utf-8")
-            catalog_size = out_path.stat().st_size
-
-            if staging_icons_dir is not None and staging_icons_dir.exists():
-                final_icons_dir = args.output_dir / "icons"
-                if final_icons_dir.exists():
-                    shutil.rmtree(final_icons_dir)
-                os.replace(staging_icons_dir, final_icons_dir)
-
-            meta = {
-                "schema_version": 2,
-                "generated_at": generated_at,
-                "mod_count": len(mods),
-                "sha256": new_digest,
-                "changed": changed,
-                "size_bytes": catalog_size,
-            }
-            (args.output_dir / "meta.json").write_text(
-                json.dumps(meta, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            if args.sweep_links:
-                (args.output_dir / "verified.json").write_text(
-                    json.dumps({"updated_at": generated_at, "urls": verified_urls}, separators=(",", ":")),
-                    encoding="utf-8",
-                )
+            catalog_size, changed = _write_outputs(args, mods, previous_catalog, staging_icons_dir, verified_urls)
         elif staging_icons_dir is not None and staging_icons_dir.exists():
             shutil.rmtree(staging_icons_dir)
 
@@ -2152,9 +2218,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(summary_md)
 
-        summary_target = args.summary_file
-        if summary_target is None and os.environ.get("GITHUB_STEP_SUMMARY"):
-            summary_target = Path(os.environ["GITHUB_STEP_SUMMARY"])
+        summary_target = args.summary_file or (
+            Path(os.environ["GITHUB_STEP_SUMMARY"]) if os.environ.get("GITHUB_STEP_SUMMARY") else None
+        )
         if summary_target is not None:
             summary_target.parent.mkdir(parents=True, exist_ok=True)
             with summary_target.open("a", encoding="utf-8") as handle:

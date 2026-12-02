@@ -37,12 +37,13 @@ def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
 class FakeHttpClient:
     """In-memory mock HttpClient for deterministic builder tests."""
 
-    def __init__(self, json_map=None, text_map=None, redirects=None, head_map=None, transient_urls=None):
+    def __init__(self, json_map=None, text_map=None, redirects=None, head_map=None, transient_urls=None, hash_map=None):
         self.json_map = json_map or {}
         self.text_map = text_map or {}
         self.redirects = redirects or {}
         self.head_map = head_map or {}
         self.transient_urls = set(transient_urls or [])
+        self.hash_map = hash_map or {}
         self.requested_urls = []
 
     def get_json(self, url: str, *, use_token: bool = False, retry_log=None):
@@ -60,6 +61,12 @@ class FakeHttpClient:
         if url not in self.text_map:
             raise build_catalog.ResourceNotFound(url)
         return self.text_map[url]
+
+    def compute_sha256(self, url: str, *, retry_log=None) -> str:
+        self.requested_urls.append(url)
+        if url not in self.hash_map:
+            raise build_catalog.ResourceNotFound(url)
+        return self.hash_map[url]
 
     def head_status(self, url: str):
         return self.head_map.get(url, (200, ""))
@@ -103,16 +110,35 @@ class IconValidatorTests(unittest.TestCase):
         awebp_res = icon_validator.validate_icon_bytes(buf.getvalue(), "anim.webp", expected_ext=".webp")
         self.assertFalse(awebp_res.ok)
 
-    def test_normalization_strips_metadata_and_resizes(self):
+    def test_normalization_strips_metadata_and_resizes_lossless_webp(self):
         info = PngImagePlugin.PngInfo()
         info.add_text("Comment", "tracking-secret-metadata")
-        raw = _make_pillow_bytes("PNG", (800, 800), pnginfo=info)
+        raw = _make_pillow_bytes("PNG", (1400, 1400), pnginfo=info)
 
-        norm = icon_validator.normalize_icon_bytes(raw, max_dim=512, output_format="png")
+        # Oversized (>1024px) PNG passes cosmetic check and normalizes to <=512px lossless WebP
+        val = icon_validator.validate_icon_bytes(raw, "big.png", expected_ext=".png")
+        self.assertTrue(val.ok, val.errors)
+        self.assertEqual(val.warnings, [])
+        self.assertTrue(val.notes)
+
+        norm = icon_validator.normalize_icon_bytes(raw, mode="webp-lossless", max_dim=512)
+        self.assertEqual(norm.fmt, "webp")
         self.assertEqual((norm.width, norm.height), (512, 512))
         self.assertNotIn(b"tracking-secret-metadata", norm.data)
         self.assertEqual(len(norm.sha256), 64)
         self.assertEqual(len(norm.dhash), 16)
+
+        # Preserve mode keeps original PNG bytes, rejects >1024px
+        small_png = _make_pillow_bytes("PNG", (64, 64))
+        pres = icon_validator.normalize_icon_bytes(small_png, mode="preserve")
+        self.assertEqual(pres.data, small_png)
+        self.assertEqual(pres.ext, "png")
+        with self.assertRaises(ValueError):
+            icon_validator.normalize_icon_bytes(raw, mode="preserve")
+
+        # Output cap rejects overly large encoded result
+        with self.assertRaises(ValueError):
+            icon_validator.normalize_icon_bytes(small_png, mode="webp-lossless", output_max_bytes=10)
 
     def test_rejects_polyglot_trailing_bytes_and_scripts(self):
         png_trailing = _make_pillow_bytes("PNG") + b"EXTRA_TRAILING"
@@ -487,7 +513,7 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertEqual(rep.status, "warn")
             self.assertTrue(any("cdn.example.com" in w for w in rep.warnings))
 
-            # URL provider direct without sha256 raises ValueError
+            # URL provider direct without sha256 computes digest when asset is reachable
             url_mod_json = mod_dir / "mod.json"
             url_mod_json.write_text(
                 json.dumps({
@@ -497,23 +523,44 @@ class CatalogBuilderTests(unittest.TestCase):
                 }) + "\n",
                 encoding="utf-8",
             )
-            fh_url = FakeHttpClient(
-                text_map={
-                    "https://cdn.example.com/levimod.json": json.dumps({
-                        "schema_version": 1,
-                        "id": "selfhost",
-                        "version": "1.0.0",
-                        "minecraft_versions": ["1.26.45.1"],
-                        "published_at": "2026-10-01T00:00:00Z",
-                        "info": {"name": "Self", "author": "Dev", "description": "D"},
-                        "download": {"type": "direct", "url": "https://cdn.example.com/self.levipack"},
-                    })
-                }
+            computed_hex = "c" * 64
+            manifest_no_sha = json.dumps({
+                "schema_version": 1,
+                "id": "selfhost",
+                "version": "1.0.0",
+                "minecraft_versions": ["1.26.45.1"],
+                "published_at": "2026-10-01T00:00:00Z",
+                "info": {"name": "Self", "author": "Dev", "description": "D"},
+                "download": {"type": "direct", "url": "https://cdn.example.com/self.levipack"},
+            })
+            fh_computable = FakeHttpClient(
+                text_map={"https://cdn.example.com/levimod.json": manifest_no_sha},
+                hash_map={"https://cdn.example.com/self.levipack": computed_hex},
             )
-            _, rep_url, _ = build_catalog.process_single_mod(
+            mod_url, rep_url, _ = build_catalog.process_single_mod(
                 url_mod_json,
                 {},
-                fh_url,
+                fh_computable,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertIsNotNone(mod_url)
+            self.assertEqual(rep_url.status, "warn")
+            self.assertEqual(mod_url["releases"][0]["assets"][0]["sha256"], computed_hex)
+
+            # When asset cannot be fetched to compute digest: strict fails, daily warns and publishes
+            fh_unreachable = FakeHttpClient(text_map={"https://cdn.example.com/levimod.json": manifest_no_sha})
+            _, rep_strict_fail, _ = build_catalog.process_single_mod(
+                url_mod_json,
+                {},
+                fh_unreachable,
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=True,
@@ -524,8 +571,25 @@ class CatalogBuilderTests(unittest.TestCase):
                 require_clamav=False,
                 require_pillow=False,
             )
-            self.assertEqual(rep_url.status, "error")
-            self.assertTrue(any("sha256" in e for e in rep_url.errors))
+            self.assertEqual(rep_strict_fail.status, "error")
+
+            mod_daily, rep_daily, _ = build_catalog.process_single_mod(
+                url_mod_json,
+                {},
+                fh_unreachable,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertIsNotNone(mod_daily)
+            self.assertEqual(rep_daily.status, "warn")
+            self.assertNotIn("sha256", mod_daily["releases"][0]["assets"][0])
 
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -709,12 +773,65 @@ class CatalogBuilderTests(unittest.TestCase):
         png = _make_pillow_bytes("PNG", (64, 64))
         cache = build_catalog.IconNormCache()
         with mock.patch("build_catalog.normalize_icon_bytes", wraps=icon_validator.normalize_icon_bytes) as norm_spy:
-            n1, hit1 = cache.get_or_normalize(png)
-            n2, hit2 = cache.get_or_normalize(png)
+            n1, hit1 = cache.get_or_normalize(png, "webp-lossless")
+            n2, hit2 = cache.get_or_normalize(png, "webp-lossless")
         self.assertFalse(hit1)
         self.assertTrue(hit2)
         self.assertEqual(n1.sha256, n2.sha256)
         self.assertEqual(norm_spy.call_count, 1)
+
+    def test_severity_policy_matrix_and_preserve_icon_mode(self):
+        self.assertEqual(build_catalog.severity("repo_gone", False), "unavailable")
+        self.assertEqual(build_catalog.severity("repo_gone", True), "fail")
+        self.assertEqual(build_catalog.severity("network_error", False), "frozen")
+        self.assertEqual(build_catalog.severity("network_error", True), "fail")
+        self.assertEqual(build_catalog.severity("icon_cosmetic", False), "note")
+        self.assertEqual(build_catalog.severity("icon_cosmetic", True), "note")
+        self.assertEqual(build_catalog.severity("icon_structural", False), "warn")
+        self.assertEqual(build_catalog.severity("icon_structural", True), "fail")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "pixelmod"
+            mod_dir.mkdir()
+            orig_png = _make_pillow_bytes("PNG", (64, 64))
+            (mod_dir / "icon.png").write_bytes(orig_png)
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "pixelmod",
+                    "name": "PixelMod",
+                    "author": "Dev",
+                    "description": "Pixel art",
+                    "icon_normalize": "preserve",
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "browser",
+                        "download_url": "https://example.com/pm",
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            staging = Path(tmp) / ".icons-staging"
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                FakeHttpClient(),
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=True,
+                reuse_immutable=True,
+                validate_icons=True,
+                normalize_icons=True,
+                icons_staging_dir=staging,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=True,
+            )
+            self.assertEqual(rep.status, "ok", rep.errors)
+            self.assertEqual(mod["icon_url"], "https://me.github.io/LeviModHub/icons/pixelmod.png")
+            self.assertEqual((staging / "pixelmod.png").read_bytes(), orig_png)
 
 
 if __name__ == "__main__":

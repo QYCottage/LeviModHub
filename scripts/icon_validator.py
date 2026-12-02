@@ -28,14 +28,17 @@ except ImportError:  # pragma: no cover - optional in stripped local envs
 # Matches Glide 5 / Android API 28+ icon support (static PNG, WebP, and JPEG only).
 SUPPORTED_ICON_FORMATS = ("png", "webp", "jpeg")
 LOCAL_ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg")
-DEFAULT_MAX_BYTES = 1024 * 1024  # 1 MiB hard cap
-DEFAULT_NOTE_BYTES = 256 * 1024  # 256 KiB advisory threshold
-DEFAULT_MIN_DIM = 32
-DEFAULT_MAX_DIM = 1024
-DEFAULT_NOTE_DIM = 512
+ICON_NORMALIZE_MODES = ("webp-lossless", "webp-lossy", "preserve")
+DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB input DoS guard
+DEFAULT_FETCH_LIMIT = DEFAULT_MAX_BYTES
+DEFAULT_OUTPUT_MAX_BYTES = 256 * 1024  # 256 KiB normalized output cap
+DEFAULT_PRESERVE_MAX_BYTES = 1024 * 1024  # 1 MiB cap when preserve skips re-encode
+DEFAULT_PRESERVE_MAX_DIM = 1024
 DEFAULT_NORMALIZED_MAX_DIM = 512
+DEFAULT_MIN_DIM = 32
+DEFAULT_NOTE_DIM = 512
+DECODE_MAX_PIXELS = 4096 * 4096
 DEFAULT_MAX_METADATA_BYTES = 64 * 1024
-DEFAULT_FETCH_LIMIT = 2 * 1024 * 1024
 
 _SCRIPT_MARKERS = (b"<svg", b"<script", b"<!doctype", b"<html", b"javascript:")
 _EXEC_SIGNATURES = (b"\x7fELF", b"PK\x03\x04", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf")
@@ -71,7 +74,7 @@ class IconValidationResult:
 
 @dataclass
 class NormalizedIcon:
-    """Canonical stripped and re-encoded icon ready for hub hosting."""
+    """Canonical stripped and re-encoded (or preserved) icon ready for hub hosting."""
 
     data: bytes
     ext: str
@@ -138,8 +141,7 @@ def _validate_png_structure(data: bytes, result: IconValidationResult) -> None:
             return
         payload = data[payload_start:payload_end]
         expected_crc = struct.unpack(">I", data[payload_end : payload_end + 4])[0]
-        actual_crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
-        if actual_crc != expected_crc:
+        if (zlib.crc32(ctype + payload) & 0xFFFFFFFF) != expected_crc:
             result.add_error(f"PNG chunk {ctype.decode('latin1', errors='replace')} failed CRC check")
             return
 
@@ -225,7 +227,7 @@ def _validate_jpeg_structure(data: bytes, result: IconValidationResult) -> None:
                 return
 
         pos += seg_len
-        if marker == 0xDA:  # SOS: scan entropy stream to next real marker
+        if marker == 0xDA:  # SOS
             while pos < n:
                 if data[pos] != 0xFF:
                     pos += 1
@@ -312,7 +314,6 @@ def _decode_with_pillow(
     result: IconValidationResult,
     *,
     min_dim: int,
-    max_dim: int,
     note_dim: int,
     require_pillow: bool,
 ) -> None:
@@ -325,7 +326,7 @@ def _decode_with_pillow(
 
     with _PIL_LOCK:
         previous_limit = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = max_dim * max_dim * 4
+        Image.MAX_IMAGE_PIXELS = DECODE_MAX_PIXELS
         try:
             with Image.open(io.BytesIO(data)) as img:
                 img.verify()
@@ -354,20 +355,17 @@ def _decode_with_pillow(
     result.width = width
     result.height = height
 
+    # Dimension checks are cosmetic at input time; normalization downscales oversized inputs.
     if width < min_dim or height < min_dim:
-        result.add_error(f"Icon resolution {width}x{height} is below minimum {min_dim}x{min_dim}")
-    elif width > max_dim or height > max_dim:
-        result.add_error(f"Icon resolution {width}x{height} exceeds maximum {max_dim}x{max_dim}")
+        result.add_note(f"Icon resolution {width}x{height} is below recommended {min_dim}x{min_dim}")
     elif width > note_dim or height > note_dim:
-        result.add_note(f"Icon resolution {width}x{height} exceeds recommended {note_dim}x{note_dim}")
+        result.add_note(f"Icon resolution {width}x{height} exceeds {note_dim}x{note_dim} (will be resized)")
 
     if fmt == "jpeg":
         result.add_note("JPEG icon has no alpha channel; PNG or WebP is recommended")
 
-    if width > 0 and height > 0:
-        ratio = max(width, height) / min(width, height)
-        if ratio > 1.5:
-            result.add_note(f"Icon aspect ratio {width}x{height} is not near-square")
+    if width > 0 and height > 0 and max(width, height) / min(width, height) > 1.5:
+        result.add_note(f"Icon aspect ratio {width}x{height} is not near-square")
 
 
 def compute_dhash(img: "Image.Image", hash_size: int = 8) -> str:
@@ -390,25 +388,55 @@ def dhash_distance(hex_a: str, hex_b: str) -> int:
 def normalize_icon_bytes(
     data: bytes,
     *,
+    mode: str = "webp-lossless",
     max_dim: int = DEFAULT_NORMALIZED_MAX_DIM,
-    output_format: str = "webp",
+    output_max_bytes: int = DEFAULT_OUTPUT_MAX_BYTES,
 ) -> NormalizedIcon:
-    """Decode, strip all metadata, resize to <= max_dim, and re-encode cleanly."""
+    """Validate/normalize icon bytes according to mode ('webp-lossless', 'webp-lossy', or 'preserve').
+
+    Note: Pillow's WebP ``lossless=True`` ignores ``quality``, and Pillow does not expose
+    WebP's true near-lossless mode (``near_lossless``).
+    """
     if Image is None:
         raise RuntimeError("Pillow is required to normalize icons")
+    if mode not in ICON_NORMALIZE_MODES:
+        raise ValueError(f"icon_normalize must be one of {', '.join(ICON_NORMALIZE_MODES)}")
 
-    target_fmt = output_format.lower()
-    if target_fmt not in ("png", "webp"):
-        raise ValueError("output_format must be 'png' or 'webp'")
+    fmt = detect_image_format(data)
+    if fmt is None:
+        raise ValueError("Unsupported icon format")
 
     with _PIL_LOCK:
         previous_limit = Image.MAX_IMAGE_PIXELS
-        Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_DIM * DEFAULT_MAX_DIM * 4
+        Image.MAX_IMAGE_PIXELS = DECODE_MAX_PIXELS
         try:
             with Image.open(io.BytesIO(data)) as img:
                 if ImageOps is not None:
                     img = ImageOps.exif_transpose(img)
                 img.load()
+                orig_width, orig_height = img.size
+
+                if mode == "preserve":
+                    if orig_width > DEFAULT_PRESERVE_MAX_DIM or orig_height > DEFAULT_PRESERVE_MAX_DIM:
+                        raise ValueError(
+                            f"Preserved icon resolution {orig_width}x{orig_height} exceeds {DEFAULT_PRESERVE_MAX_DIM}x{DEFAULT_PRESERVE_MAX_DIM}"
+                        )
+                    if len(data) > DEFAULT_PRESERVE_MAX_BYTES:
+                        raise ValueError(
+                            f"Preserved icon size {len(data)} bytes exceeds {DEFAULT_PRESERVE_MAX_BYTES} bytes"
+                        )
+                    dhash = compute_dhash(img)
+                    ext = "jpg" if fmt == "jpeg" else fmt
+                    return NormalizedIcon(
+                        data=data,
+                        ext=ext,
+                        fmt=fmt,
+                        width=orig_width,
+                        height=orig_height,
+                        sha256=hashlib.sha256(data).hexdigest(),
+                        dhash=dhash,
+                    )
+
                 if img.mode not in ("RGB", "RGBA"):
                     has_alpha = "A" in img.getbands() or "transparency" in img.info
                     img = img.convert("RGBA" if has_alpha else "RGB")
@@ -417,24 +445,25 @@ def normalize_icon_bytes(
                 width, height = img.size
                 dhash = compute_dhash(img)
                 out = io.BytesIO()
-                if target_fmt == "webp":
-                    img.save(out, format="WEBP", quality=90, method=6)
-                    ext = "webp"
+                if mode == "webp-lossless":
+                    img.save(out, format="WEBP", lossless=True, method=6)
                 else:
-                    img.save(out, format="PNG", optimize=True)
-                    ext = "png"
+                    img.save(out, format="WEBP", quality=90, method=6)
         finally:
             Image.MAX_IMAGE_PIXELS = previous_limit
 
     encoded = out.getvalue()
-    digest = hashlib.sha256(encoded).hexdigest()
+    if len(encoded) > output_max_bytes:
+        raise ValueError(
+            f"Normalized icon size {len(encoded)} bytes exceeds output cap of {output_max_bytes} bytes"
+        )
     return NormalizedIcon(
         data=encoded,
-        ext=ext,
-        fmt=target_fmt,
+        ext="webp",
+        fmt="webp",
         width=width,
         height=height,
-        sha256=digest,
+        sha256=hashlib.sha256(encoded).hexdigest(),
         dhash=dhash,
     )
 
@@ -497,26 +526,24 @@ def validate_icon_bytes(
     expected_ext: Optional[str] = None,
     file_path: Optional[Path] = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
-    note_bytes: int = DEFAULT_NOTE_BYTES,
+    note_bytes: int = DEFAULT_OUTPUT_MAX_BYTES,
     min_dim: int = DEFAULT_MIN_DIM,
-    max_dim: int = DEFAULT_MAX_DIM,
     note_dim: int = DEFAULT_NOTE_DIM,
     run_clamav: bool = False,
     require_clamav: bool = False,
     require_pillow: bool = False,
-    is_local_repo_icon: bool = False,
 ) -> IconValidationResult:
-    """Validate icon bytes for Glide-compatible formats, polyglots, resolution, and optional AV."""
+    """Validate icon bytes: structural checks reject; cosmetic checks record notes."""
     result = IconValidationResult(source=source, byte_size=len(data))
 
     if not data:
         result.add_error("Icon file is empty")
         return result
     if len(data) > max_bytes:
-        result.add_error(f"Icon size {len(data)} bytes exceeds maximum {max_bytes} bytes")
+        result.add_error(f"Icon size {len(data)} bytes exceeds DoS limit of {max_bytes} bytes")
         return result
     if len(data) > note_bytes:
-        result.add_note(f"Icon size {len(data)} bytes exceeds recommended {note_bytes} bytes")
+        result.add_note(f"Input icon size {len(data)} bytes exceeds {note_bytes} bytes (will be normalized)")
 
     lead_issue = _contains_suspicious_payload(data[:4096], check_leading_pe=True)
     if lead_issue:
@@ -532,19 +559,10 @@ def validate_icon_bytes(
     result.detected_format = fmt
 
     if expected_ext:
-        ext_map = {
-            ".png": "png",
-            ".jpg": "jpeg",
-            ".jpeg": "jpeg",
-            ".webp": "webp",
-        }
+        ext_map = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp"}
         mapped = ext_map.get(expected_ext.lower())
         if mapped and mapped != fmt:
-            msg = f"File extension {expected_ext} does not match detected format {fmt}"
-            if is_local_repo_icon:
-                result.add_error(msg)
-            else:
-                result.add_warning(msg)
+            result.add_note(f"File extension {expected_ext} does not match detected format {fmt}")
 
     _validate_container_structure(data, fmt, result)
     if not result.ok:
@@ -555,7 +573,6 @@ def validate_icon_bytes(
         fmt,
         result,
         min_dim=min_dim,
-        max_dim=max_dim,
         note_dim=note_dim,
         require_pillow=require_pillow,
     )
@@ -583,7 +600,6 @@ def validate_icon_file(path: Path, **kwargs) -> IconValidationResult:
         str(path),
         expected_ext=path.suffix.lower(),
         file_path=path,
-        is_local_repo_icon=True,
         **kwargs,
     )
 

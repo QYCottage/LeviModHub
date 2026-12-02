@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import sys
@@ -58,6 +59,7 @@ def is_valid_iso8601(value: Any) -> bool:
     return parsed.tzinfo is not None
 
 
+@functools.lru_cache(maxsize=4)
 def _load_schema(name: str) -> dict[str, Any]:
     return json.loads((SCHEMAS_DIR / name).read_text(encoding="utf-8"))
 

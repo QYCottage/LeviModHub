@@ -202,6 +202,10 @@
     },
     "enabled": { "type": "boolean" },
     "shared_icon_ok": { "type": "boolean" },
+    "icon_normalize": {
+      "type": "string",
+      "enum": ["webp-lossless", "webp-lossy", "preserve"]
+    },
     "override_mode": {
       "type": "string",
       "enum": ["fallback", "override"]
