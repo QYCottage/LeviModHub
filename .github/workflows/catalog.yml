@@ -41,7 +41,7 @@ jobs:
           export HUB_PAGES_BASE="${HUB_PAGES_BASE:-$DEFAULT_PAGES_BASE}"
           export CATALOG_FALLBACK_URL="${CATALOG_FALLBACK_URL:-${DEFAULT_PAGES_BASE}/catalog.json}"
           export HUB_RAW_BASE="${HUB_RAW_BASE:-https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main}"
-          python scripts/build_catalog.py --normalize-icons --sweep-links --require-pillow --github-annotations
+          python scripts/build_catalog.py --keep-going --normalize-icons --sweep-links --require-pillow --github-annotations
         env:
           GITHUB_TOKEN: ${{ github.token }}
           CATALOG_FALLBACK_URL: ${{ vars.CATALOG_FALLBACK_URL }}

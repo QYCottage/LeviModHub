@@ -33,6 +33,19 @@ jobs:
         run: python scripts/schema_validator.py --require-jsonschema
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+      - name: Smoke-build one mod per provider
+        run: |
+          export HUB_RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main"
+          python scripts/build_catalog.py \
+            --check-only \
+            --strict \
+            --no-fallback \
+            --mods waila,levimap,moreinfo \
+            --validate-icons \
+            --require-pillow \
+            --github-annotations
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
       - name: Detect changed mods in PR
         id: changed
         run: |

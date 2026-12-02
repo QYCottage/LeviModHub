@@ -195,6 +195,8 @@ def validate_mod_registration_file(
                     fname = Path(urlparse(durl).path).name
                     if Path(fname).suffix.lower() not in ALLOWED_DIRECT_EXTENSIONS:
                         errors.append(f"{path}: releases[{idx}] direct URL must end in .levipack, .zip, .so, or .mcmod")
+                    if not SHA256_PATTERN.fullmatch(str(rel.get("sha256", "")).strip()):
+                        errors.append(f"{path}: releases[{idx}] direct downloads require a sha256 digest")
 
     # Deduplicate messages while preserving order
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))

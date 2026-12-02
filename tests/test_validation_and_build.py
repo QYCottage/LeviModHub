@@ -376,8 +376,280 @@ class CatalogBuilderTests(unittest.TestCase):
         self.assertEqual(reports["deadmod"].status, "unavailable")
 
     def test_partial_write_refused_without_check_only(self):
-        with self.assertRaises(ValueError):
-            build_catalog.main(["--mods", "volt", "--no-fallback"])
+        self.assertEqual(build_catalog.main(["--mods", "volt", "--no-fallback"]), 2)
+
+    def test_keep_going_marks_permanent_value_error_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "broken"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({"id": "broken", "provider": "github", "repository": "dev/broken"}) + "\n",
+                encoding="utf-8",
+            )
+            fake_http = FakeHttpClient(
+                json_map={"https://api.github.com/repos/dev/broken/releases?per_page=20": []}
+            )
+
+            _, rep_fail, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                fake_http,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                keep_going=False,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertEqual(rep_fail.status, "error")
+
+            _, rep_kg, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                fake_http,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                keep_going=True,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertEqual(rep_kg.status, "unavailable")
+
+    def test_direct_sha256_required_and_non_github_host_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "selfhost"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+
+            # Static direct without sha256 fails schema validation
+            mod_json.write_text(
+                json.dumps({
+                    "id": "selfhost",
+                    "name": "Self",
+                    "author": "Dev",
+                    "description": "Self-hosted direct",
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "direct",
+                        "download_url": "https://cdn.example.com/self.levipack",
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            errs, _ = schema_validator.validate_mod_registration_file(mod_json)
+            self.assertTrue(any("sha256" in e for e in errs))
+
+            # With sha256, non-github.com host emits warning and passes
+            mod_json.write_text(
+                json.dumps({
+                    "id": "selfhost",
+                    "name": "Self",
+                    "author": "Dev",
+                    "description": "Self-hosted direct",
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "direct",
+                        "download_url": "https://cdn.example.com/self.levipack",
+                        "sha256": "b" * 64,
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                FakeHttpClient(),
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertIsNotNone(mod)
+            self.assertEqual(rep.status, "warn")
+            self.assertTrue(any("cdn.example.com" in w for w in rep.warnings))
+
+            # URL provider direct without sha256 raises ValueError
+            url_mod_json = mod_dir / "mod.json"
+            url_mod_json.write_text(
+                json.dumps({
+                    "id": "selfhost",
+                    "provider": "url",
+                    "metadata_url": "https://cdn.example.com/levimod.json",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            fh_url = FakeHttpClient(
+                text_map={
+                    "https://cdn.example.com/levimod.json": json.dumps({
+                        "schema_version": 1,
+                        "id": "selfhost",
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "published_at": "2026-10-01T00:00:00Z",
+                        "info": {"name": "Self", "author": "Dev", "description": "D"},
+                        "download": {"type": "direct", "url": "https://cdn.example.com/self.levipack"},
+                    })
+                }
+            )
+            _, rep_url, _ = build_catalog.process_single_mod(
+                url_mod_json,
+                {},
+                fh_url,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=True,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertEqual(rep_url.status, "error")
+            self.assertTrue(any("sha256" in e for e in rep_url.errors))
+
+    def test_rejected_icon_sets_warn_when_validate_icons_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "badicon"
+            mod_dir.mkdir()
+            (mod_dir / "icon.png").write_bytes(b"<svg></svg>")
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "badicon",
+                    "name": "BadIcon",
+                    "author": "Dev",
+                    "description": "Test",
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "browser",
+                        "download_url": "https://example.com/dl",
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                FakeHttpClient(),
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=True,
+                icons_staging_dir=Path(tmp) / ".icons-staging",
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=True,
+            )
+            self.assertIsNotNone(mod)
+            self.assertEqual(rep.status, "warn")
+            self.assertTrue(rep.warnings)
+
+    def test_sweep_updates_latest_version_and_updated_at_when_newest_dropped(self):
+        mods = [
+            {
+                "id": "tworel",
+                "latest_version": "2.0.0",
+                "updated_at": "2026-11-15T00:00:00Z",
+                "releases": [
+                    {
+                        "version": "2.0.0",
+                        "published_at": "2026-11-15T00:00:00Z",
+                        "download_type": "direct",
+                        "assets": [{"name": "v2.levipack", "download_url": "https://example.com/v2.levipack"}],
+                    },
+                    {
+                        "version": "1.0.0",
+                        "published_at": "2026-10-01T00:00:00Z",
+                        "download_type": "direct",
+                        "assets": [{"name": "v1.levipack", "download_url": "https://example.com/v1.levipack"}],
+                    },
+                ],
+            }
+        ]
+        reports = {"tworel": build_catalog.ModReport(mod_id="tworel", source=Path("mods/tworel/mod.json"))}
+        fh = FakeHttpClient(
+            head_map={
+                "https://example.com/v2.levipack": (404, "Not Found"),
+                "https://example.com/v1.levipack": (200, "OK"),
+            }
+        )
+        kept, _ = build_catalog.sweep_dead_links(mods, reports, fh, {})
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["latest_version"], "1.0.0")
+        self.assertEqual(kept[0]["updated_at"], "2026-10-01T00:00:00Z")
+
+    def test_shared_icon_ok_suppresses_expected_duplicates(self):
+        records = {"a": ("same", "0" * 16), "b": ("same", "0" * 16)}
+        reps = {
+            "a": build_catalog.ModReport(mod_id="a", source=Path("mods/a/mod.json")),
+            "b": build_catalog.ModReport(mod_id="b", source=Path("mods/b/mod.json")),
+        }
+        build_catalog.flag_duplicate_icons(records, reps, shared_icon_ok_ids={"a", "b"})
+        self.assertEqual(reps["a"].warnings, [])
+        self.assertEqual(reps["b"].warnings, [])
+
+    def test_failed_build_leaves_no_orphan_icons_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mods_root = Path(tmp) / "mods"
+            good = mods_root / "goodmod"
+            bad = mods_root / "badmod"
+            good.mkdir(parents=True)
+            bad.mkdir(parents=True)
+            (good / "icon.png").write_bytes(_make_pillow_bytes("PNG", (64, 64)))
+            (good / "mod.json").write_text(
+                json.dumps({
+                    "id": "goodmod",
+                    "name": "Good",
+                    "author": "Dev",
+                    "description": "Good",
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "browser",
+                        "download_url": "https://example.com/good",
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            (bad / "mod.json").write_text("{invalid json\n", encoding="utf-8")
+            out_dir = Path(tmp) / "dist"
+            with mock.patch.object(build_catalog, "MODS_ROOT", mods_root):
+                rc = build_catalog.main([
+                    "--no-fallback",
+                    "--normalize-icons",
+                    "--require-pillow",
+                    "--output-dir",
+                    str(out_dir),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertFalse((out_dir / "icons").exists())
+            self.assertFalse((out_dir / ".icons-staging").exists())
+            self.assertFalse((out_dir / "catalog.json").exists())
 
 
 if __name__ == "__main__":

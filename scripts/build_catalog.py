@@ -10,6 +10,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -671,6 +672,8 @@ def load_static_mod(
     source: Path,
     hub_raw_base: str,
     previous_mod: Optional[dict[str, Any]] = None,
+    *,
+    warnings_out: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "id": require_text(data, "id", source),
@@ -729,6 +732,11 @@ def load_static_mod(
             normalized["min_launcher_version"] = release["min_launcher_version"].strip()[:64]
 
         if download_type == "direct":
+            parsed_host = (urlparse(download_url).hostname or "").lower()
+            if parsed_host != "github.com" and warnings_out is not None:
+                warnings_out.append(
+                    f"{source}: direct download is hosted on {parsed_host or 'unknown'}, not github.com"
+                )
             name = direct_asset_name(download_url)
             if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
                 raise ValueError(f"{source}: direct downloads must end in .levipack, .zip, .so, or .mcmod")
@@ -745,9 +753,10 @@ def load_static_mod(
             size = release.get("size")
             if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
                 asset["size"] = size
-            digest = normalize_digest(release.get("sha256")) or prev_sha_map.get(download_url)
-            if digest:
-                asset["sha256"] = digest
+            digest = normalize_digest(release.get("sha256"))
+            if not digest:
+                raise ValueError(f"{source}: direct downloads require a sha256 digest")
+            asset["sha256"] = digest
             normalized["assets"] = [asset]
         else:
             normalized["download_url"] = download_url
@@ -1243,6 +1252,8 @@ def _release_from_url_manifest(
     manifest: dict[str, Any],
     metadata_url: str,
     prev_sha_map: Optional[dict[str, str]] = None,
+    *,
+    warnings_out: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     version = require_text(manifest, "version", metadata_url, max_len=64)
     minecraft_versions = normalize_minecraft_versions(manifest.get("minecraft_versions"), metadata_url)
@@ -1284,6 +1295,11 @@ def _release_from_url_manifest(
         rel["min_launcher_version"] = manifest["min_launcher_version"].strip()[:64]
 
     if download_type == "direct":
+        parsed_host = (urlparse(download_url).hostname or "").lower()
+        if parsed_host != "github.com" and warnings_out is not None:
+            warnings_out.append(
+                f"{metadata_url}: direct download is hosted on {parsed_host or 'unknown'}, not github.com"
+            )
         name = download.get("name")
         name = name.strip() if isinstance(name, str) and name.strip() else direct_asset_name(download_url)
         if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
@@ -1300,9 +1316,10 @@ def _release_from_url_manifest(
         size = download.get("size")
         if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
             asset["size"] = size
-        digest = normalize_digest(download.get("sha256")) or (prev_sha_map or {}).get(download_url)
-        if digest:
-            asset["sha256"] = digest
+        digest = normalize_digest(download.get("sha256"))
+        if not digest:
+            raise ValueError(f"{metadata_url}: direct downloads require a sha256 digest")
+        asset["sha256"] = digest
         rel["assets"] = [asset]
     else:
         rel["download_url"] = download_url
@@ -1349,12 +1366,12 @@ def load_url_mod(
     inline_releases = manifest.get("releases")
     if isinstance(inline_releases, list) and inline_releases:
         for item in inline_releases:
-            rel = _release_from_url_manifest(item, metadata_url, prev_sha_map)
+            rel = _release_from_url_manifest(item, metadata_url, prev_sha_map, warnings_out=warnings_out)
             if rel["version"] not in seen_versions:
                 releases.append(rel)
                 seen_versions.add(rel["version"])
     else:
-        current_rel = _release_from_url_manifest(manifest, metadata_url, prev_sha_map)
+        current_rel = _release_from_url_manifest(manifest, metadata_url, prev_sha_map, warnings_out=warnings_out)
         releases.append(current_rel)
         seen_versions.add(current_rel["version"])
 
@@ -1362,7 +1379,7 @@ def load_url_mod(
     if hist_urls:
         def _fetch_hist(u: str):
             m = _load_remote_manifest(http, u, u, strict=strict, retry_log=notes_out)
-            return u, _release_from_url_manifest(m, u, prev_sha_map)
+            return u, _release_from_url_manifest(m, u, prev_sha_map, warnings_out=warnings_out)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(hist_urls))) as pool:
             futs = {pool.submit(_fetch_hist, u): u for u in hist_urls}
@@ -1415,7 +1432,7 @@ def _process_mod_icon(
     *,
     validate_icons: bool,
     normalize_icons: bool,
-    output_dir: Optional[Path],
+    icons_staging_dir: Optional[Path],
     hub_pages_base: str,
     run_clamav: bool,
     require_clamav: bool,
@@ -1461,16 +1478,15 @@ def _process_mod_icon(
             report.errors.extend(icon_res.errors)
             report.status = "error"
         else:
-            report.notes.extend(icon_res.errors)
+            report.warnings.extend(icon_res.errors)
         return None
 
-    if normalize_icons and output_dir is not None and icon_res.raw_bytes is not None:
+    if normalize_icons and icons_staging_dir is not None and icon_res.raw_bytes is not None:
         try:
             norm = normalize_icon_bytes(icon_res.raw_bytes)
-            icons_dir = output_dir / "icons"
-            icons_dir.mkdir(parents=True, exist_ok=True)
+            icons_staging_dir.mkdir(parents=True, exist_ok=True)
             icon_filename = f"{mod['id']}.{norm.ext}"
-            (icons_dir / icon_filename).write_bytes(norm.data)
+            (icons_staging_dir / icon_filename).write_bytes(norm.data)
             mod["icon_url"] = f"{hub_pages_base}/icons/{icon_filename}"
             mod["icon_sha256"] = norm.sha256
             report.icon_summary = f"{norm.fmt} {norm.width}x{norm.height} (normalized)"
@@ -1606,6 +1622,7 @@ def sweep_dead_links(
                 rep.releases_count = 0
                 rep.warnings.append("All releases returned 404/410; omitted from catalog")
 
+    print(f"Link sweep: {len(to_check)} checked, {len(dead_urls)} dead, {len(updated_verified)} verified in total")
     return surviving_mods, updated_verified
 
 
@@ -1658,10 +1675,12 @@ def process_single_mod(
     hub_raw_base: str,
     hub_pages_base: str,
     strict: bool,
+    keep_going: bool = False,
     reuse_immutable: bool,
     validate_icons: bool,
     normalize_icons: bool,
-    output_dir: Optional[Path],
+    output_dir: Optional[Path] = None,
+    icons_staging_dir: Optional[Path] = None,
     run_clamav: bool,
     require_clamav: bool,
     require_pillow: bool,
@@ -1688,7 +1707,7 @@ def process_single_mod(
 
     try:
         if provider == "static":
-            mod = load_static_mod(data, source, hub_raw_base, previous)
+            mod = load_static_mod(data, source, hub_raw_base, previous, warnings_out=report.warnings)
             report.status = "ok"
         elif provider == "github":
             mod, used_cache = load_github_mod(
@@ -1728,8 +1747,12 @@ def process_single_mod(
             report.errors.append(str(error))
             return None, report, None
     except Exception as error:
-        report.status = "error"
-        report.errors.append(str(error))
+        if keep_going:
+            report.status = "unavailable"
+            report.notes.append(str(error))
+        else:
+            report.status = "error"
+            report.errors.append(str(error))
         return None, report, None
 
     mod = _apply_legacy_names(mod, previous_mods)
@@ -1737,13 +1760,14 @@ def process_single_mod(
     if mod.get("releases"):
         report.latest_version = str(mod["releases"][0].get("version", ""))
 
+    staging_target = icons_staging_dir if icons_staging_dir is not None else (output_dir / "icons" if output_dir is not None else None)
     icon_hashes = _process_mod_icon(
         mod,
         source,
         report,
         validate_icons=validate_icons,
         normalize_icons=normalize_icons,
-        output_dir=output_dir,
+        icons_staging_dir=staging_target,
         hub_pages_base=hub_pages_base,
         run_clamav=run_clamav,
         require_clamav=require_clamav,
@@ -1760,8 +1784,11 @@ def process_single_mod(
 def flag_duplicate_icons(
     icon_records: dict[str, tuple[str, str]],
     reports_by_id: dict[str, ModReport],
+    *,
+    shared_icon_ok_ids: Optional[set[str]] = None,
 ) -> None:
     """Warn when distinct mod IDs share identical or near-identical icons (impersonation signal)."""
+    allowed = shared_icon_ok_ids or set()
     by_sha: dict[str, list[str]] = {}
     items = sorted(icon_records.items())
     for mod_id, (sha, _) in items:
@@ -1769,8 +1796,12 @@ def flag_duplicate_icons(
 
     for sha, ids in by_sha.items():
         if len(ids) > 1:
+            if all(mid in allowed for mid in ids):
+                continue
             joined = ", ".join(ids)
             for mod_id in ids:
+                if mod_id in allowed:
+                    continue
                 rep = reports_by_id.get(mod_id)
                 if rep:
                     rep.warnings.append(f"Icon matches exact SHA-256 of other mod(s): {joined}")
@@ -1779,8 +1810,12 @@ def flag_duplicate_icons(
         for id_b, (sha_b, dhash_b) in items[idx + 1 :]:
             if sha_a == sha_b:
                 continue
+            if id_a in allowed and id_b in allowed:
+                continue
             if dhash_distance(dhash_a, dhash_b) <= 4:
                 for mid, other in ((id_a, id_b), (id_b, id_a)):
+                    if mid in allowed:
+                        continue
                     rep = reports_by_id.get(mid)
                     if rep:
                         rep.warnings.append(f"Icon visually matches '{other}' (near-duplicate dHash)")
@@ -1854,6 +1889,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--pretty", action="store_true", help="Write indented catalog.json instead of minified JSON.")
     parser.add_argument("--strict", action="store_true", help="Fail instead of falling back on transient errors.")
+    parser.add_argument(
+        "--keep-going",
+        action="store_true",
+        help="Publish the mods that built and mark permanent failures unavailable instead of failing the run.",
+    )
     parser.add_argument("--check-only", action="store_true", help="Validate mods without writing dist/catalog.json.")
     parser.add_argument("--changed-base", default="", help="Only build/validate mods changed relative to git ref.")
     parser.add_argument("--only-changed-mods", action="store_true", help="With --changed-base, check only changed mods.")
@@ -1916,13 +1956,29 @@ def main(argv: list[str] | None = None) -> int:
 
         is_partial = len(selected_sources) != len(all_sources)
         if is_partial and not args.check_only:
-            raise ValueError("Refusing to write partial catalog when filtering mods; pass --check-only")
+            print("Refusing to write partial catalog when filtering mods; pass --check-only", file=sys.stderr)
+            return 2
 
         previous_mods, previous_catalog = load_previous_catalog(http, fallback_url)
         verified_urls: dict[str, str] = {}
         if args.sweep_links and fallback_url and not args.check_only:
             verified_url = fallback_url.rsplit("/", 1)[0] + "/verified.json"
             verified_urls = load_verified_cache(http, verified_url)
+
+        shared_icon_ok_ids: set[str] = set()
+        for src in selected_sources:
+            try:
+                raw_cfg = json.loads(src.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict) and raw_cfg.get("shared_icon_ok") is True:
+                    shared_icon_ok_ids.add(src.parent.name)
+            except Exception:
+                pass
+
+        staging_icons_dir: Optional[Path] = None
+        if args.normalize_icons and not args.check_only:
+            staging_icons_dir = args.output_dir / ".icons-staging"
+            if staging_icons_dir.exists():
+                shutil.rmtree(staging_icons_dir)
 
         mods: list[dict[str, Any]] = []
         reports: list[ModReport] = list(extra_reports)
@@ -1940,10 +1996,11 @@ def main(argv: list[str] | None = None) -> int:
                         hub_raw_base=hub_raw_base,
                         hub_pages_base=hub_pages_base,
                         strict=args.strict,
+                        keep_going=args.keep_going,
                         reuse_immutable=not args.no_reuse,
                         validate_icons=args.validate_icons,
                         normalize_icons=args.normalize_icons and not args.check_only,
-                        output_dir=None if args.check_only else args.output_dir,
+                        icons_staging_dir=staging_icons_dir,
                         run_clamav=args.clamav,
                         require_clamav=args.require_clamav,
                         require_pillow=args.require_pillow,
@@ -1971,7 +2028,10 @@ def main(argv: list[str] | None = None) -> int:
 
         reports_by_id = {r.mod_id: r for r in reports}
         if icon_records:
-            flag_duplicate_icons(icon_records, reports_by_id)
+            flag_duplicate_icons(icon_records, reports_by_id, shared_icon_ok_ids=shared_icon_ok_ids)
+            for rep in reports:
+                if rep.warnings and rep.status == "ok":
+                    rep.status = "warn"
 
         errors = [r for r in reports if r.status == "error"]
         if not errors and args.sweep_links and not args.check_only:
@@ -2014,6 +2074,12 @@ def main(argv: list[str] | None = None) -> int:
             out_path.write_text(serialized, encoding="utf-8")
             catalog_size = out_path.stat().st_size
 
+            if staging_icons_dir is not None and staging_icons_dir.exists():
+                final_icons_dir = args.output_dir / "icons"
+                if final_icons_dir.exists():
+                    shutil.rmtree(final_icons_dir)
+                os.replace(staging_icons_dir, final_icons_dir)
+
             meta = {
                 "schema_version": 2,
                 "generated_at": generated_at,
@@ -2031,6 +2097,8 @@ def main(argv: list[str] | None = None) -> int:
                     json.dumps({"updated_at": generated_at, "urls": verified_urls}, separators=(",", ":")),
                     encoding="utf-8",
                 )
+        elif staging_icons_dir is not None and staging_icons_dir.exists():
+            shutil.rmtree(staging_icons_dir)
 
         summary_md = render_markdown_summary(
             reports,

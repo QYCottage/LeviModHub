@@ -6,5 +6,5 @@
   "bootstrap_ref": "main",
   "include_prereleases": false,
   "max_releases": 20,
-  "enabled": true
+  "enabled": false
 }
