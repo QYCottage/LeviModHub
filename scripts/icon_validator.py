@@ -26,6 +26,10 @@ except ImportError:  # pragma: no cover - optional in stripped local envs
 
 
 # Matches Glide 5 / Android API 28+ icon support (static PNG, WebP, and JPEG only).
+class IconOutputTooLarge(ValueError):
+    """The normalized encoding exceeded the output cap; a lossy encode may fit."""
+
+
 SUPPORTED_ICON_FORMATS = ("png", "webp", "jpeg")
 LOCAL_ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg")
 ICON_NORMALIZE_MODES = ("webp-lossless", "webp-lossy", "preserve")
@@ -454,7 +458,7 @@ def normalize_icon_bytes(
 
     encoded = out.getvalue()
     if len(encoded) > output_max_bytes:
-        raise ValueError(
+        raise IconOutputTooLarge(
             f"Normalized icon size {len(encoded)} bytes exceeds output cap of {output_max_bytes} bytes"
         )
     return NormalizedIcon(

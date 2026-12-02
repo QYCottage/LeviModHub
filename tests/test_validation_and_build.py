@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import random
 import json
 import struct
 import sys
@@ -715,6 +716,40 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertEqual(rep.status, "ok")
             self.assertNotIn("sha256", mod["releases"][0]["assets"][0])
             self.assertNotIn(asset_url, fake_http.requested_urls)
+
+    def test_icon_lossless_falls_back_to_lossy_when_over_output_cap(self):
+        """A photographic icon that will not fit lossless must still ship normalized."""
+        random.seed(7)
+        img = Image.new("RGB", (512, 512))
+        px = img.load()
+        for y in range(512):
+            for x in range(512):
+                px[x, y] = ((x * 3 + y) % 256, (y * 5) % 256, random.randrange(256))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        raw = buf.getvalue()
+
+        norm, hit, note = build_catalog._normalize_icon_with_fallback(raw, "webp-lossless", None)
+        self.assertFalse(hit)
+        self.assertIsNotNone(note)
+        self.assertIn("lossy", note)
+        self.assertLessEqual(len(norm.data), 256 * 1024)
+        self.assertEqual(norm.ext, "webp")
+
+    def test_icon_lossy_mode_does_not_retry(self):
+        """Only the lossless default degrades; an explicit lossy choice is final."""
+        from unittest import mock
+
+        calls = []
+
+        def fake(raw, *, mode="webp-lossless", **kwargs):
+            calls.append(mode)
+            raise icon_validator.IconOutputTooLarge("too big")
+
+        with mock.patch.object(build_catalog, "normalize_icon_bytes", side_effect=fake):
+            with self.assertRaises(icon_validator.IconOutputTooLarge):
+                build_catalog._normalize_icon_with_fallback(b"raw", "webp-lossy", None)
+        self.assertEqual(calls, ["webp-lossy"])
 
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:

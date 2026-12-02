@@ -42,6 +42,7 @@ from icon_validator import (  # noqa: E402
     NormalizedIcon,
     dhash_distance,
     normalize_icon_bytes,
+    IconOutputTooLarge,
     validate_icon_file,
     validate_icon_url,
 )
@@ -1588,6 +1589,33 @@ def _apply_legacy_names(mod: dict[str, Any], previous_mods: dict[str, dict[str, 
     return mod
 
 
+def _normalize_icon_with_fallback(
+    raw_bytes: bytes,
+    mode: str,
+    icon_cache: Optional["IconNormCache"],
+) -> tuple[Any, bool, Optional[str]]:
+    """Encode the icon, degrading lossless to lossy when lossless will not fit.
+
+    A photographic icon can exceed the output cap at 512px even though the same
+    pixels fit comfortably as lossy WebP, and keeping the untouched original is
+    the worst of the three options. Returns (normalized, cache_hit, note).
+    """
+
+    def _encode(chosen_mode: str):
+        if icon_cache is not None:
+            return icon_cache.get_or_normalize(raw_bytes, chosen_mode)
+        return normalize_icon_bytes(raw_bytes, mode=chosen_mode), False
+
+    try:
+        norm, hit = _encode(mode)
+        return norm, hit, None
+    except IconOutputTooLarge:
+        if mode != "webp-lossless":
+            raise
+    norm, hit = _encode("webp-lossy")
+    return norm, hit, "lossless icon exceeded the output cap; saved lossy WebP instead"
+
+
 def _process_mod_icon(
     mod: dict[str, Any],
     source: Path,
@@ -1641,10 +1669,11 @@ def _process_mod_icon(
 
     if normalize_icons and icons_staging_dir is not None and icon_res.raw_bytes is not None:
         try:
-            if icon_cache is not None:
-                norm, cache_hit = icon_cache.get_or_normalize(icon_res.raw_bytes, icon_normalize_mode)
-            else:
-                norm, cache_hit = normalize_icon_bytes(icon_res.raw_bytes, mode=icon_normalize_mode), False
+            norm, cache_hit, fallback_note = _normalize_icon_with_fallback(
+                icon_res.raw_bytes, icon_normalize_mode, icon_cache
+            )
+            if fallback_note:
+                report.notes.append(fallback_note)
             icons_staging_dir.mkdir(parents=True, exist_ok=True)
             icon_filename = f"{mod['id']}.{norm.ext}"
             (icons_staging_dir / icon_filename).write_bytes(norm.data)
