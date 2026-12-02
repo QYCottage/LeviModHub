@@ -71,9 +71,12 @@ PER_MOD_DEADLINE_SECONDS = 45.0
 CHANGELOG_PREVIEW_LIMIT = 280
 DESCRIPTION_LIMIT = 1000
 SWEEP_OLD_SLICE_LIMIT = 50
-# How many of a mod's newest releases may be hashed when the provider omits a digest.
-# Older entries reuse whatever _previous_sha256_by_url remembered and are never re-hashed.
-HASH_NEWEST_RELEASES = 3
+# Per-build ceiling on digest backfill. Hashing is the only step that downloads
+# whole assets, so it is capped globally rather than per mod: whatever is left
+# keeps no digest this run and is picked up by the next one, because computed
+# values are published and reused through _previous_sha256_by_url.
+HASH_MAX_ASSETS_PER_BUILD = 40
+HASH_MAX_BYTES_PER_BUILD = 512 * 1024 * 1024
 
 SeverityAction = Literal["note", "warn", "fail", "frozen", "unavailable"]
 
@@ -721,8 +724,9 @@ def matches_any(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(lower_name, pattern.lower()) for pattern in patterns)
 
 
-def _previous_sha256_by_url(previous_mod: Optional[dict[str, Any]]) -> dict[str, str]:
-    mapping: dict[str, str] = {}
+def _previous_sha256_by_url(previous_mod: Optional[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Map download URL to the digest recorded for it, plus the size it described."""
+    mapping: dict[str, dict[str, Any]] = {}
     if not isinstance(previous_mod, dict):
         return mapping
     for rel in previous_mod.get("releases", []) or []:
@@ -734,8 +738,37 @@ def _previous_sha256_by_url(previous_mod: Optional[dict[str, Any]]) -> dict[str,
                 and isinstance(asset.get("download_url"), str)
                 and isinstance(asset.get("sha256"), str)
             ):
-                mapping[asset["download_url"]] = asset["sha256"]
+                size = asset.get("size")
+                mapping[asset["download_url"]] = {
+                    "sha256": asset["sha256"],
+                    "size": size if isinstance(size, int) else None,
+                }
     return mapping
+
+
+def _reusable_digest(
+    prev_sha_map: Optional[dict[str, Any]],
+    url: str,
+    size: Any = None,
+) -> Optional[str]:
+    """A stored digest is only reused when the asset it described is unchanged.
+
+    A release asset can be replaced under the same URL, so the recorded checksum
+    is tied to the byte size that was hashed. A size mismatch means different
+    bytes and the stored value is discarded rather than trusted.
+    """
+    record = (prev_sha_map or {}).get(url)
+    if isinstance(record, str):  # tolerate a catalog written before sizes were recorded
+        return record
+    if not isinstance(record, dict):
+        return None
+    digest = record.get("sha256")
+    if not isinstance(digest, str):
+        return None
+    recorded_size = record.get("size")
+    if isinstance(recorded_size, int) and isinstance(size, int) and recorded_size != size:
+        return None
+    return digest
 
 
 def _build_direct_asset(
@@ -776,7 +809,7 @@ def _build_direct_asset(
     if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
         asset["size"] = size
 
-    digest = normalize_digest(explicit_sha) or (prev_sha_map or {}).get(download_url)
+    digest = normalize_digest(explicit_sha) or _reusable_digest(prev_sha_map, download_url, size)
     if not digest and http is not None:
         try:
             digest = http.compute_sha256(download_url, retry_log=notes_out)
@@ -943,7 +976,7 @@ def collect_release_assets(
         size = asset.get("size")
         if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
             entry["size"] = size
-        digest = normalize_digest(asset.get("digest")) or (prev_sha_map or {}).get(url)
+        digest = normalize_digest(asset.get("digest")) or _reusable_digest(prev_sha_map, url, size)
         if digest:
             entry["sha256"] = digest
         result.append(entry)
@@ -951,41 +984,81 @@ def collect_release_assets(
     return result
 
 
-def _fill_missing_digests(
+class HashBudget:
+    """Per-build ceiling on digest downloads, spent newest releases first."""
+
+    def __init__(
+        self,
+        max_assets: int = HASH_MAX_ASSETS_PER_BUILD,
+        max_bytes: int = HASH_MAX_BYTES_PER_BUILD,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._assets = max(0, max_assets)
+        self._bytes = max(0, max_bytes)
+
+    def claim(self, size: Optional[int]) -> bool:
+        """Reserve one asset. False when the asset or byte budget is spent."""
+        with self._lock:
+            if self._assets <= 0:
+                return False
+            if isinstance(size, int) and size > self._bytes:
+                return False
+            self._assets -= 1
+            if isinstance(size, int):
+                self._bytes -= size
+            return True
+
+    @property
+    def remaining_assets(self) -> int:
+        with self._lock:
+            return self._assets
+
+
+def _backfill_digests(
     http: "HttpClient",
-    assets: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
     source: Any,
+    budget: HashBudget,
     *,
     strict: bool,
     warnings_out: Optional[list[str]] = None,
     notes_out: Optional[list[str]] = None,
-) -> list[dict[str, Any]]:
-    """Compute SHA-256 for assets whose provider supplied no digest.
+) -> None:
+    """Hash assets the provider left without a digest, newest release first.
 
-    The static and URL providers already hash the file when the manifest omits a
-    digest. GitHub assets can also arrive without ``asset.digest``, so the same
-    fallback applies here; callers bound it to the newest releases so a long
-    release history is never re-hashed.
+    Runs after the releases are sorted, so the entries a launcher is most likely
+    to offer are covered before older history. Anything the budget cannot reach
+    keeps no digest and is picked up by a later build, because the values that
+    were computed are published and reused through _previous_sha256_by_url.
     """
-    for asset in assets:
-        if asset.get("sha256"):
-            continue
-        url = asset.get("download_url")
-        if not isinstance(url, str) or not url:
-            continue
-        label = asset.get("name") or url
-        try:
-            asset["sha256"] = http.compute_sha256(url, retry_log=notes_out)
-        except (RuntimeError, ValueError) as error:
-            message = f"{source}: could not compute sha256 for {label}: {error}"
-            if severity("sha256_missing", strict) == "fail":
-                raise ValueError(message) from error
-            if warnings_out is not None:
-                warnings_out.append(message)
-            continue
-        if severity("sha256_computed", strict) != "fail" and notes_out is not None:
-            notes_out.append(f"{source}: computed missing sha256 for {label}")
-    return assets
+    deferred = 0
+    for entry in entries:
+        for asset in entry.get("assets") or []:
+            if asset.get("sha256"):
+                continue
+            url = asset.get("download_url")
+            if not isinstance(url, str) or not url:
+                continue
+            size = asset.get("size")
+            if not budget.claim(size if isinstance(size, int) else None):
+                deferred += 1
+                continue
+            label = asset.get("name") or url
+            try:
+                asset["sha256"] = http.compute_sha256(url, retry_log=notes_out)
+            except (RuntimeError, ValueError) as error:
+                message = f"{source}: could not compute sha256 for {label}: {error}"
+                if severity("sha256_missing", strict) == "fail":
+                    raise ValueError(message) from error
+                if warnings_out is not None:
+                    warnings_out.append(message)
+                continue
+            if notes_out is not None:
+                notes_out.append(f"{source}: computed missing sha256 for {label}")
+    if deferred and notes_out is not None:
+        notes_out.append(
+            f"{source}: {deferred} asset(s) left without a digest; backfill continues on a later build"
+        )
 
 
 def _has_candidate_direct_asset(release: dict[str, Any]) -> bool:
@@ -1233,7 +1306,7 @@ def load_github_mod(
     hub_raw_base: str,
     strict: bool,
     reuse_immutable: bool,
-    hash_missing_digests: bool,
+    digest_budget: Optional[HashBudget],
     warnings_out: list[str],
     notes_out: list[str],
 ) -> tuple[dict[str, Any], bool]:
@@ -1475,15 +1548,6 @@ def load_github_mod(
         assets = collect_release_assets(
             effective_repository, release, manifest, registration, override_mode, manifest_source, prev_sha_map
         )
-        if assets and hash_missing_digests and idx < HASH_NEWEST_RELEASES:
-            assets = _fill_missing_digests(
-                http,
-                assets,
-                manifest_source,
-                strict=strict,
-                warnings_out=warnings_out,
-                notes_out=notes_out,
-            )
         if not assets:
             warnings_out.append(f"{effective_repository} {tag} has no supported release assets; skipping release")
             return None, None, manifest_ref
@@ -1543,6 +1607,16 @@ def load_github_mod(
         raise ValueError(f"{source}: no valid GitHub releases were discovered")
 
     catalog_releases.sort(key=lambda rel: rel["published_at"], reverse=True)
+    if digest_budget is not None:
+        _backfill_digests(
+            http,
+            catalog_releases,
+            source,
+            digest_budget,
+            strict=strict,
+            warnings_out=warnings_out,
+            notes_out=notes_out,
+        )
     extra = catalog_mod.pop("_extra_info", {})
     catalog_mod["releases"] = catalog_releases
     apply_optional_mod_metadata(
@@ -2007,7 +2081,7 @@ def process_single_mod(
     strict: bool,
     keep_going: bool = False,
     reuse_immutable: bool,
-    hash_missing_digests: bool = False,
+    digest_budget: Optional[HashBudget] = None,
     validate_icons: bool,
     normalize_icons: bool,
     output_dir: Optional[Path] = None,
@@ -2065,7 +2139,7 @@ def process_single_mod(
                 hub_raw_base=hub_raw_base,
                 strict=strict,
                 reuse_immutable=reuse_immutable,
-                hash_missing_digests=hash_missing_digests,
+                digest_budget=digest_budget,
                 warnings_out=report.warnings,
                 notes_out=report.notes,
             )
@@ -2356,6 +2430,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--require-clamav", action="store_true", help="Fail if clamscan is unavailable during icon checks.")
     parser.add_argument("--require-pillow", action="store_true", help="Fail if Pillow is missing during icon checks.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent mod fetch workers.")
+    parser.add_argument(
+        "--hash-max-assets",
+        type=int,
+        default=HASH_MAX_ASSETS_PER_BUILD,
+        help="Assets to hash for missing digests in one build.",
+    )
+    parser.add_argument(
+        "--hash-max-bytes",
+        type=int,
+        default=HASH_MAX_BYTES_PER_BUILD,
+        help="Bytes to download for missing digests in one build.",
+    )
     parser.add_argument("--summary-file", type=Path, default=None, help="Markdown summary path.")
     parser.add_argument("--github-annotations", action="store_true", help="Emit GitHub ::warning:: and ::error:: lines.")
     return parser.parse_args(argv)
@@ -2398,6 +2484,11 @@ def main(argv: list[str] | None = None) -> int:
         reports: list[ModReport] = list(extra_reports)
         icon_records: dict[str, tuple[str, str]] = {}
         icon_cache = IconNormCache()
+        digest_budget = (
+            None
+            if args.check_only
+            else HashBudget(args.hash_max_assets, args.hash_max_bytes)
+        )
 
         if selected_sources:
             max_workers = max(1, min(args.workers, len(selected_sources)))
@@ -2413,7 +2504,7 @@ def main(argv: list[str] | None = None) -> int:
                         strict=args.strict,
                         keep_going=args.keep_going,
                         reuse_immutable=not args.no_reuse,
-                        hash_missing_digests=not args.check_only,
+                        digest_budget=digest_budget,
                         validate_icons=args.validate_icons,
                         normalize_icons=args.normalize_icons and not args.check_only,
                         icons_staging_dir=staging_icons_dir,

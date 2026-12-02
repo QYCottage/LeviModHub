@@ -645,7 +645,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False,
                 reuse_immutable=True,
-                hash_missing_digests=True,
+                digest_budget=build_catalog.HashBudget(),
                 validate_icons=False,
                 normalize_icons=False,
                 run_clamav=False,
@@ -705,7 +705,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False,
                 reuse_immutable=True,
-                hash_missing_digests=False,
+                digest_budget=None,
                 validate_icons=False,
                 normalize_icons=False,
                 run_clamav=False,
@@ -812,7 +812,7 @@ class CatalogBuilderTests(unittest.TestCase):
         for n in range(releases, 0, -1):
             rels.append({
                 "tag_name": f"v1.{n}.0",
-                "published_at": f"2026-1{n}-01T00:00:00Z",
+                "published_at": f"2026-{n:02d}-01T00:00:00Z",
                 "html_url": f"https://github.com/dev/ttf/releases/tag/v1.{n}.0",
                 "body": f"notes {n}",
                 "assets": [{
@@ -922,6 +922,78 @@ class CatalogBuilderTests(unittest.TestCase):
             by_version = {r["version"]: r for r in mod2["releases"]}
             self.assertEqual(by_version["1.1.0"]["_manifest_ref"], "v1.1.0")
             self.assertEqual(by_version["1.1.0"]["minecraft_versions"], ["1.26.60.1"])
+
+    def _nodigest_fixture(self, tmp, releases=3):
+        mod_dir = Path(tmp) / "backfill"
+        mod_dir.mkdir(exist_ok=True)
+        mod_json = mod_dir / "mod.json"
+        mod_json.write_text(
+            json.dumps({
+                "id": "backfill",
+                "provider": "github",
+                "repository": "dev/backfill",
+                "manifest_mode": "mod_json_only",
+                "minecraft_versions": ["1.26.45.1"],
+                "info": {"name": "Backfill", "author": "Dev", "description": "Assets without digests."},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        releases_url = "https://api.github.com/repos/dev/backfill/releases?per_page=20"
+        rels, hash_map = [], {}
+        for n in range(releases, 0, -1):
+            url = f"https://github.com/dev/backfill/releases/download/v1.{n}.0/bf.levipack"
+            hash_map[url] = f"{n}" * 64
+            rels.append({
+                "tag_name": f"v1.{n}.0",
+                "published_at": f"2026-{n:02d}-01T00:00:00Z",
+                "html_url": f"https://github.com/dev/backfill/releases/tag/v1.{n}.0",
+                "body": f"notes {n}",
+                "assets": [{"name": "bf.levipack", "browser_download_url": url, "size": 1000 * n}],
+            })
+        return mod_json, FakeHttpClient(json_map={releases_url: rels}, hash_map=hash_map)
+
+    def test_digest_backfill_respects_the_budget_and_continues_next_build(self):
+        """A cold catalog is hashed over several builds, newest first."""
+        with tempfile.TemporaryDirectory() as tmp:
+            def _build(previous, budget):
+                mod_json, fake = self._nodigest_fixture(tmp, releases=3)
+                return build_catalog.process_single_mod(
+                    mod_json, previous, fake,
+                    hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                    hub_pages_base="https://me.github.io/LeviModHub",
+                    strict=False, reuse_immutable=True, digest_budget=budget,
+                    validate_icons=False, normalize_icons=False,
+                    run_clamav=False, require_clamav=False, require_pillow=False,
+                )
+
+            mod1, rep1, _ = _build({}, build_catalog.HashBudget(max_assets=1))
+            self.assertIsNotNone(mod1)
+            hashed = [r["version"] for r in mod1["releases"] if r["assets"][0].get("sha256")]
+            self.assertEqual(hashed, ["1.3.0"], "the newest release should be hashed first")
+            self.assertTrue(any("backfill continues" in n for n in rep1.notes))
+
+            mod2, rep2, _ = _build({"backfill": mod1}, build_catalog.HashBudget(max_assets=1))
+            hashed2 = sorted(
+                r["version"] for r in mod2["releases"] if r["assets"][0].get("sha256")
+            )
+            self.assertEqual(hashed2, ["1.2.0", "1.3.0"], "the next build should continue the backfill")
+
+    def test_digest_reuse_rejects_a_replaced_asset(self):
+        """A recorded digest is only trusted while the byte size still matches."""
+        prev = {"https://example.com/a.levipack": {"sha256": "a" * 64, "size": 1000}}
+        self.assertEqual(
+            build_catalog._reusable_digest(prev, "https://example.com/a.levipack", 1000), "a" * 64
+        )
+        self.assertIsNone(
+            build_catalog._reusable_digest(prev, "https://example.com/a.levipack", 2048)
+        )
+        self.assertIsNone(build_catalog._reusable_digest(prev, "https://example.com/b.levipack", 1000))
+
+    def test_digest_reuse_accepts_a_legacy_string_entry(self):
+        prev = {"https://example.com/a.levipack": "b" * 64}
+        self.assertEqual(
+            build_catalog._reusable_digest(prev, "https://example.com/a.levipack", 999), "b" * 64
+        )
 
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
