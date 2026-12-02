@@ -28,7 +28,7 @@ Sidecar artifacts in `dist/`:
 
 ## 3. Workflows & local checks
 
-- **[pr-check.yml](../.github/workflows/pr-check.yml)**: runs offline schema validation, unit tests, a 3-provider live smoke check (`waila,levimap,moreinfo`), and strict validation on PR-changed mods.
+- **[pr-check.yml](../.github/workflows/pr-check.yml)**: runs offline schema validation, unit tests, a 3-provider live smoke check (`waila,levimap,moreinfo`), and strict validation on PR-changed mods. Both workflows cache `scripts/requirements.txt` through `setup-python` and are bounded by `timeout-minutes`.
 - **[catalog.yml](../.github/workflows/catalog.yml)**: runs on `main` pushes, manual dispatch, and every **24 hours** (`0 0 * * *`) with `--keep-going --normalize-icons --sweep-links`, skipping deploy when `meta.json` reports `changed: false`.
 
 ```bash

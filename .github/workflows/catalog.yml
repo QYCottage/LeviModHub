@@ -23,6 +23,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     outputs:
       should_deploy: ${{ steps.build_meta.outputs.should_deploy }}
     steps:
@@ -30,6 +31,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
       - name: Install build dependencies
         run: python -m pip install --quiet -r scripts/requirements.txt
       - name: Build minified catalog
