@@ -4,16 +4,40 @@ What an icon may be, what the published catalog and its companion files look lik
 
 ## 1. Icon pipeline & normalization
 
-Icons are normalised to what Android clients decode natively (`BitmapFactory`, API 21+; [Glide 5](https://github.com/bumptech/glide) in the reference launcher on `minSdkVersion 28`):
+Icons are accepted only in the formats the reference client can actually draw.
+That limit comes from **the client's decode stack, not from Android**: the
+reference launcher reads icons through [Glide 5](https://github.com/bumptech/glide)
+on `minSdkVersion 28`, and Glide hands the bytes to `BitmapFactory` unless a
+decoder is registered for the format. No decoder is registered for AVIF or JPEG XL.
 
-- **Allowed formats**: **static PNG, WebP, and JPEG** (local `mods/<id>/icon.<ext>`, `icon_url`, or `info.icon`).
+So the constraint is Glide's, and it is version-specific:
+
+| Format | Why it is or is not accepted |
+| --- | --- |
+| **PNG, WebP, JPEG** | Decoded by `BitmapFactory` on every API level the launcher supports |
+| AVIF | `BitmapFactory` only from API 31, and Glide 5 registers no AVIF decoder — a client on API 28–30 cannot draw it at all |
+| JPEG XL | No `BitmapFactory` support on any release |
+
+A launcher that registers an AVIF decoder could accept AVIF; the hub serves WebP
+regardless, so it never has to.
+
+- **Allowed input formats**: **static PNG, WebP, and JPEG** (local `mods/<id>/icon.<ext>`, `icon_url`, or `info.icon`).
 - **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, animated GIF/WebP).
-- **Cosmetic handling (never rejected)**: oversized input bytes (up to `8 MiB` DoS guard), >`512 px` dimensions (auto-downscaled to `≤ 512×512`), non-square aspect ratio, JPEG without alpha, and extension/format mismatches are logged as advisory `NOTE`s and normalized cleanly.
-- **Per-mod `icon_normalize` option**:
-  - `"webp-lossless"` *(default)*: strips metadata, resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks the `≤ 256 KiB` output cap. If lossless will not fit — a photographic icon can exceed it at 512 px — the same pixels are saved as lossy WebP instead of falling back to the untouched original.
-  - `"webp-lossy"`: saves lossy WebP (`quality=90, method=6`) under `≤ 256 KiB`.
-  - `"preserve"`: keeps original validated bytes (useful for pixel art); also enforces structural checks plus `≤ 1024×1024` and `≤ 1 MiB`.
-- **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes. `--clamav` is a local opt-in and does not run in CI.
+- **Cosmetic handling (never rejected)**: oversized input bytes (up to `8 MiB` DoS guard), dimensions above the target, non-square aspect ratio, JPEG without alpha, and extension/format mismatches are logged as advisory `NOTE`s and normalized cleanly.
+
+### Every icon is re-encoded
+
+The bytes served are never the bytes uploaded. Each icon is decoded to pixels and
+re-encoded from scratch, which drops **all** metadata — EXIF, ICC profile, XMP,
+PNG text chunks, comments — along with any trailing data the original container
+carried. Only the pixels survive. A valid image is never rejected for its
+metadata; the metadata simply does not reach the catalog.
+
+- `"webp-lossless"` *(default)*: resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks the `≤ 256 KiB` output cap. If lossless will not fit — a photographic icon can exceed it at 512 px — the same pixels are saved as lossy WebP instead of falling back to the untouched original.
+- `"webp-lossy"`: saves lossy WebP (`quality=90, method=6`) under `≤ 256 KiB`.
+- `"preserve"`: keeps the **original format** rather than converting to WebP — PNG stays PNG, JPEG stays JPEG, WebP stays WebP. It is still re-encoded from pixels, so metadata is dropped and the result is bounded at `≤ 1024×1024` and `≤ 1 MiB`. Use it for pixel art that a WebP round-trip would soften.
+
+- **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`, and a shared icon is stored once. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes.
 
 ## 2. `catalog.json` & generated artifacts (`dist/`)
 

@@ -1,4 +1,4 @@
-"""Icon format, structural integrity, normalization, duplicate hashing, and optional ClamAV checks."""
+"""Icon format, structural integrity, normalization and duplicate hashing."""
 
 from __future__ import annotations
 
@@ -59,7 +59,6 @@ class IconValidationResult:
     width: Optional[int] = None
     height: Optional[int] = None
     byte_size: int = 0
-    clamav_status: str = "not-run"
     notes: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -420,107 +419,51 @@ def normalize_icon_bytes(
                 img.load()
                 orig_width, orig_height = img.size
 
-                if mode == "preserve":
-                    if orig_width > DEFAULT_PRESERVE_MAX_DIM or orig_height > DEFAULT_PRESERVE_MAX_DIM:
-                        raise ValueError(
-                            f"Preserved icon resolution {orig_width}x{orig_height} exceeds {DEFAULT_PRESERVE_MAX_DIM}x{DEFAULT_PRESERVE_MAX_DIM}"
-                        )
-                    if len(data) > DEFAULT_PRESERVE_MAX_BYTES:
-                        raise ValueError(
-                            f"Preserved icon size {len(data)} bytes exceeds {DEFAULT_PRESERVE_MAX_BYTES} bytes"
-                        )
-                    dhash = compute_dhash(img)
-                    ext = "jpg" if fmt == "jpeg" else fmt
-                    return NormalizedIcon(
-                        data=data,
-                        ext=ext,
-                        fmt=fmt,
-                        width=orig_width,
-                        height=orig_height,
-                        sha256=hashlib.sha256(data).hexdigest(),
-                        dhash=dhash,
-                    )
+                preserve = mode == "preserve"
+                limit_dim = DEFAULT_PRESERVE_MAX_DIM if preserve else max_dim
 
                 if img.mode not in ("RGB", "RGBA"):
                     has_alpha = "A" in img.getbands() or "transparency" in img.info
                     img = img.convert("RGBA" if has_alpha else "RGB")
-                if max(img.size) > max_dim:
-                    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                if max(img.size) > limit_dim:
+                    img.thumbnail((limit_dim, limit_dim), Image.Resampling.LANCZOS)
                 width, height = img.size
                 dhash = compute_dhash(img)
+
+                # Rebuild from pixels so nothing carried in img.info survives: no
+                # EXIF, no ICC profile, no PNG text chunks, no XMP.
+                img = Image.frombytes(img.mode, img.size, img.tobytes())
+
                 out = io.BytesIO()
-                if mode == "webp-lossless":
+                if preserve:
+                    save_format = {"jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}[fmt]
+                    save_kwargs = {"optimize": True} if save_format in ("PNG", "JPEG") else {"method": 6}
+                    img.save(out, format=save_format, **save_kwargs)
+                    ext = "jpg" if fmt == "jpeg" else fmt
+                elif mode == "webp-lossless":
                     img.save(out, format="WEBP", lossless=True, method=6)
+                    ext, fmt = "webp", "webp"
                 else:
                     img.save(out, format="WEBP", quality=90, method=6)
+                    ext, fmt = "webp", "webp"
         finally:
             Image.MAX_IMAGE_PIXELS = previous_limit
 
     encoded = out.getvalue()
-    if len(encoded) > output_max_bytes:
+    cap = DEFAULT_PRESERVE_MAX_BYTES if preserve else output_max_bytes
+    if len(encoded) > cap:
         raise IconOutputTooLarge(
-            f"Normalized icon size {len(encoded)} bytes exceeds output cap of {output_max_bytes} bytes"
+            f"Normalized icon size {len(encoded)} bytes exceeds output cap of {cap} bytes"
         )
     return NormalizedIcon(
         data=encoded,
-        ext="webp",
-        fmt="webp",
+        ext=ext,
+        fmt=fmt,
         width=width,
         height=height,
         sha256=hashlib.sha256(encoded).hexdigest(),
         dhash=dhash,
     )
-
-
-def _scan_with_clamav(
-    data: Optional[bytes],
-    file_path: Optional[Path],
-    result: IconValidationResult,
-    *,
-    require_clamav: bool,
-) -> None:
-    clamscan = shutil.which("clamscan")
-    if not clamscan:
-        result.clamav_status = "unavailable"
-        if require_clamav:
-            result.add_error("ClamAV (clamscan) is required but not installed")
-        return
-
-    temp_path: Optional[Path] = None
-    try:
-        target = file_path
-        if target is None:
-            if data is None:
-                return
-            fd, raw_name = tempfile.mkstemp(prefix="levimod_icon_")
-            temp_path = Path(raw_name)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-            target = temp_path
-
-        proc = subprocess.run(
-            [clamscan, "--no-summary", "--infected", str(target)],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        if proc.returncode == 0:
-            result.clamav_status = "clean"
-        elif proc.returncode == 1:
-            detail = (proc.stdout or proc.stderr).strip() or "malware signature matched"
-            result.clamav_status = "infected"
-            result.add_error(f"Virus scan failed: {detail}")
-        else:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
-            result.clamav_status = "error"
-            result.add_error(f"ClamAV scan error: {detail}")
-    except subprocess.TimeoutExpired:
-        result.clamav_status = "timeout"
-        result.add_error("ClamAV scan timed out")
-    finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink(missing_ok=True)
 
 
 def validate_icon_bytes(
@@ -533,8 +476,6 @@ def validate_icon_bytes(
     note_bytes: int = DEFAULT_OUTPUT_MAX_BYTES,
     min_dim: int = DEFAULT_MIN_DIM,
     note_dim: int = DEFAULT_NOTE_DIM,
-    run_clamav: bool = False,
-    require_clamav: bool = False,
     require_pillow: bool = False,
 ) -> IconValidationResult:
     """Validate icon bytes: structural checks reject; cosmetic checks record notes."""
@@ -583,8 +524,6 @@ def validate_icon_bytes(
     if not result.ok:
         return result
 
-    if run_clamav or require_clamav:
-        _scan_with_clamav(data, file_path, result, require_clamav=require_clamav)
 
     if result.ok:
         result.raw_bytes = data

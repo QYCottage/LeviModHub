@@ -88,9 +88,13 @@ predate this release but were never given a version of their own:
   including `--strict`. The full text stays in the manifest.
 - `changelog` is a **500-character** preview per release. `changelog_url` carries
   the full notes and is set for every release that has a release page.
-- `icon_url` points at a hub-hosted WebP rather than the upstream file, so the
-  bytes served are the bytes that were validated. The file is named by its
-  content hash, so mods sharing an icon share one file and one URL. PNG, WebP and JPEG are
+- `icon_url` points at a hub-hosted file rather than the upstream one. Every icon
+  is decoded to pixels and re-encoded, which drops all metadata — EXIF, ICC, XMP,
+  PNG text chunks — so only the pixels reach the catalog. The file is named by its
+  content hash, so mods sharing an icon share one file and one URL.
+- `icon_normalize: "preserve"` keeps the original format instead of converting to
+  WebP. It is still re-encoded from pixels, and an oversized source is resized
+  rather than rejected. PNG, WebP and JPEG are
   accepted; JPEG XL and AVIF are not, because Android cannot decode them.
 - `assets[].sha256` is a bare 64-character lowercase hex digest. A `sha256:`
   prefix from the GitHub API or a manifest is normalised away — a prefixed value

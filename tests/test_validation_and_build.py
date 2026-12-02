@@ -136,13 +136,20 @@ class IconValidatorTests(unittest.TestCase):
         self.assertEqual(len(norm.sha256), 64)
         self.assertEqual(len(norm.dhash), 16)
 
-        # Preserve mode keeps original PNG bytes, rejects >1024px
+        # Preserve mode keeps the PNG container but re-encodes from pixels, so
+        # the bytes differ while the image is identical.
         small_png = _make_pillow_bytes("PNG", (64, 64))
         pres = icon_validator.normalize_icon_bytes(small_png, mode="preserve")
-        self.assertEqual(pres.data, small_png)
         self.assertEqual(pres.ext, "png")
-        with self.assertRaises(ValueError):
-            icon_validator.normalize_icon_bytes(raw, mode="preserve")
+        self.assertEqual(pres.fmt, "png")
+        self.assertEqual(pres.data[:8], b"\x89PNG\r\n\x1a\n")
+        with Image.open(io.BytesIO(pres.data)) as got, Image.open(io.BytesIO(small_png)) as want:
+            self.assertEqual(got.tobytes(), want.tobytes())
+        # An oversized source is resized rather than rejected: preserve keeps the
+        # container, not the resolution.
+        big = icon_validator.normalize_icon_bytes(raw, mode="preserve")
+        self.assertEqual(big.ext, "png")
+        self.assertLessEqual(max(big.width, big.height), icon_validator.DEFAULT_PRESERVE_MAX_DIM)
 
         # Output cap rejects overly large encoded result
         with self.assertRaises(ValueError):
@@ -172,17 +179,6 @@ class IconValidatorTests(unittest.TestCase):
             res = icon_validator.validate_icon_url("https://example.com/icon.png")
         self.assertFalse(res.ok)
         self.assertIn("timed out", " ".join(res.errors).lower())
-
-    def test_clamav_infected_fails(self):
-        png = _make_pillow_bytes("PNG", (64, 64))
-        fake_proc = mock.Mock(returncode=1, stdout="stream: Eicar-Signature FOUND\n", stderr="")
-        with mock.patch("icon_validator.shutil.which", return_value="/usr/bin/clamscan"), mock.patch(
-            "icon_validator.subprocess.run", return_value=fake_proc
-        ):
-            res = icon_validator.validate_icon_bytes(png, "icon.png", run_clamav=True, require_clamav=True)
-        self.assertFalse(res.ok)
-        self.assertEqual(res.clamav_status, "infected")
-
 
 class HttpClientTests(unittest.TestCase):
     def test_retries_on_503_and_succeeds(self):
@@ -306,8 +302,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 validate_icons=True,
                 normalize_icons=True,
                 output_dir=out_dir,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=True,
             )
             self.assertEqual(rep.status, "ok", rep.errors)
@@ -348,8 +342,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 validate_icons=False,
                 normalize_icons=False,
                 output_dir=None,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep.status, "frozen")
@@ -368,8 +360,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 validate_icons=False,
                 normalize_icons=False,
                 output_dir=None,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep2.status, "error")
@@ -441,8 +431,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep_fail.status, "error")
@@ -458,8 +446,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep_kg.status, "unavailable")
@@ -518,8 +504,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertIsNotNone(mod)
@@ -560,8 +544,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertIsNotNone(mod_url)
@@ -580,8 +562,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep_strict_fail.status, "error")
@@ -596,8 +576,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertIsNotNone(mod_daily)
@@ -660,8 +638,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 digest_budget=build_catalog.HashBudget(),
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
 
@@ -720,8 +696,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 digest_budget=None,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
 
@@ -858,7 +832,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod1)
             self.assertEqual(mod1["releases"][0]["_manifest_ref"], "main")
@@ -871,7 +845,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             by_version = {r["version"]: r for r in mod2["releases"]}
             # The aged-out release is either refreshed from the branch or dropped;
@@ -893,7 +867,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod1)
             self.assertEqual(mod1["releases"][0]["_manifest_ref"], "v1.2.0")
@@ -905,7 +879,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             # Pagination stops at the first tag the previous catalog knows, so the
             # older release is carried forward rather than fetched and re-cached.
@@ -929,7 +903,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertEqual(mod1["releases"][0]["_manifest_ref"], "main")
 
@@ -939,7 +913,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             by_version = {r["version"]: r for r in mod2["releases"]}
             self.assertEqual(by_version["1.1.0"]["_manifest_ref"], "v1.1.0")
@@ -985,7 +959,7 @@ class CatalogBuilderTests(unittest.TestCase):
                     hub_pages_base="https://me.github.io/LeviModHub",
                     strict=False, reuse_immutable=True, digest_budget=budget,
                     validate_icons=False, normalize_icons=False,
-                    run_clamav=False, require_clamav=False, require_pillow=False,
+                    require_pillow=False,
                 )
 
             mod1, rep1, _ = _build({}, build_catalog.HashBudget(max_assets=1))
@@ -1069,7 +1043,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod, rep.errors)
             self.assertEqual(len(mod["releases"]), 150)
@@ -1083,7 +1057,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod1)
 
@@ -1100,7 +1074,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod2, rep2.errors)
             by_version = {r["version"]: r for r in mod2["releases"]}
@@ -1135,7 +1109,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod, rep.errors)
             self.assertLessEqual(len(mod["description"]), build_catalog.DESCRIPTION_LIMIT)
@@ -1223,7 +1197,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod, rep.errors)
             by_version = {r["version"]: r for r in mod["releases"]}
@@ -1240,7 +1214,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod, rep.errors)
             self.assertEqual(len(mod["releases"]), 2)
@@ -1261,7 +1235,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertTrue(any("matched no release" in w for w in rep.warnings))
 
@@ -1326,7 +1300,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
                 hub_pages_base="https://me.github.io/LeviModHub",
                 strict=False, reuse_immutable=True, validate_icons=False,
-                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+                normalize_icons=False, require_pillow=False,
             )
             self.assertIsNotNone(mod, rep.errors)
             self.assertEqual(len(mod["releases"]), 1)
@@ -1396,7 +1370,7 @@ class CatalogBuilderTests(unittest.TestCase):
                     hub_pages_base="https://me.github.io/LeviModHub",
                     strict=False, reuse_immutable=True, validate_icons=True,
                     normalize_icons=True, icons_staging_dir=staging,
-                    run_clamav=False, require_clamav=False, require_pillow=True,
+                    require_pillow=True,
                 )
                 self.assertIsNotNone(mod, rep.errors)
                 urls.append(mod["icon_url"])
@@ -1437,8 +1411,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 validate_icons=False,
                 normalize_icons=True,
                 icons_staging_dir=Path(tmp) / ".icons-staging",
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=True,
             )
             self.assertIsNotNone(mod)
@@ -1508,8 +1480,6 @@ class CatalogBuilderTests(unittest.TestCase):
                     reuse_immutable=True,
                     validate_icons=False,
                     normalize_icons=False,
-                    run_clamav=False,
-                    require_clamav=False,
                     require_pillow=False,
                 )
 
@@ -1656,8 +1626,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 reuse_immutable=True,
                 validate_icons=False,
                 normalize_icons=False,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=False,
             )
             self.assertEqual(rep.status, "frozen")
@@ -1718,8 +1686,6 @@ class CatalogBuilderTests(unittest.TestCase):
                 validate_icons=True,
                 normalize_icons=True,
                 icons_staging_dir=staging,
-                run_clamav=False,
-                require_clamav=False,
                 require_pillow=True,
             )
             self.assertEqual(rep.status, "ok", rep.errors)
@@ -1728,7 +1694,10 @@ class CatalogBuilderTests(unittest.TestCase):
                 r"^https://me\.github\.io/LeviModHub/icons/[0-9a-f]{16}\.png$",
             )
             icon_file = mod["icon_url"].rsplit("/", 1)[-1]
-            self.assertEqual((staging / icon_file).read_bytes(), orig_png)
+            stored = (staging / icon_file).read_bytes()
+            self.assertEqual(stored[:8], b"\x89PNG\r\n\x1a\n", "preserve keeps the PNG container")
+            with Image.open(io.BytesIO(stored)) as got, Image.open(io.BytesIO(orig_png)) as want:
+                self.assertEqual(got.tobytes(), want.tobytes())
 
 
 if __name__ == "__main__":

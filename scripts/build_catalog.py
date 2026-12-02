@@ -2317,8 +2317,6 @@ def _process_mod_icon(
     hub_pages_base: str,
     previous_mod: Optional[dict[str, Any]],
     icon_cache: Optional[IconNormCache],
-    run_clamav: bool,
-    require_clamav: bool,
     require_pillow: bool,
 ) -> Optional[tuple[str, str]]:
     """Validate and optionally normalize icon using centralized severity policy."""
@@ -2333,11 +2331,11 @@ def _process_mod_icon(
 
     if local_icon is not None:
         icon_res = validate_icon_file(
-            local_icon, run_clamav=run_clamav, require_clamav=require_clamav, require_pillow=require_pillow
+            local_icon, require_pillow=require_pillow
         )
     else:
         icon_res = validate_icon_url(
-            mod["icon_url"], run_clamav=run_clamav, require_clamav=require_clamav, require_pillow=require_pillow
+            mod["icon_url"], require_pillow=require_pillow
         )
 
     dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else ""
@@ -2577,8 +2575,6 @@ def process_single_mod(
     output_dir: Optional[Path] = None,
     icons_staging_dir: Optional[Path] = None,
     icon_cache: Optional[IconNormCache] = None,
-    run_clamav: bool,
-    require_clamav: bool,
     require_pillow: bool,
 ) -> tuple[Optional[dict[str, Any]], ModReport, Optional[tuple[str, str]]]:
     mod_id = source.parent.name
@@ -2721,8 +2717,6 @@ def process_single_mod(
         hub_pages_base=hub_pages_base,
         previous_mod=previous,
         icon_cache=icon_cache,
-        run_clamav=run_clamav,
-        require_clamav=require_clamav,
         require_pillow=require_pillow,
     )
     if report.errors:
@@ -3059,8 +3053,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--validate-icons", action="store_true", help="Validate local and remote mod icons.")
     parser.add_argument("--normalize-icons", action="store_true", help="Re-encode icons to dist/icons/ and add icon_sha256.")
     parser.add_argument("--sweep-links", action="store_true", help="HEAD-check release links and prune 404/410 entries.")
-    parser.add_argument("--clamav", action="store_true", help="Run opt-in ClamAV scan when validating icons.")
-    parser.add_argument("--require-clamav", action="store_true", help="Fail if clamscan is unavailable during icon checks.")
     parser.add_argument("--require-pillow", action="store_true", help="Fail if Pillow is missing during icon checks.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent mod fetch workers.")
     parser.add_argument(
@@ -3150,8 +3142,6 @@ def main(argv: list[str] | None = None) -> int:
                         normalize_icons=args.normalize_icons and not args.check_only,
                         icons_staging_dir=staging_icons_dir,
                         icon_cache=icon_cache,
-                        run_clamav=args.clamav,
-                        require_clamav=args.require_clamav,
                         require_pillow=args.require_pillow,
                     ): source
                     for source in selected_sources
