@@ -8,7 +8,7 @@ Icons are normalised to what Android clients decode natively (`BitmapFactory`, A
 - **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, animated GIF/WebP).
 - **Cosmetic handling (never rejected)**: oversized input bytes (up to `8 MiB` DoS guard), >`512 px` dimensions (auto-downscaled to `≤ 512×512`), non-square aspect ratio, JPEG without alpha, and extension/format mismatches are logged as advisory `NOTE`s and normalized cleanly.
 - **Per-mod `icon_normalize` option**:
-  - `"webp-lossless"` *(default)*: strips metadata, resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks `≤ 256 KiB` output cap.
+  - `"webp-lossless"` *(default)*: strips metadata, resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks the `≤ 256 KiB` output cap. If lossless will not fit — a photographic icon can exceed it at 512 px — the same pixels are saved as lossy WebP instead of falling back to the untouched original.
   - `"webp-lossy"`: saves lossy WebP (`quality=90, method=6`) under `≤ 256 KiB`.
   - `"preserve"`: keeps original validated bytes (useful for pixel art); also enforces structural checks plus `≤ 1024×1024` and `≤ 1 MiB`.
 - **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes. `--clamav` is a local opt-in and does not run in CI.

@@ -10,7 +10,7 @@ Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`
 | `provider` | string | No | `"static"` (default when omitted), `"github"`, or `"url"`. |
 | `enabled` | boolean | No | Set `false` to disable a mod cleanly without deleting its registration (`true` by default). |
 | `schema_version` | integer | No | Optional registration schema version (`1` or `2`). |
-| `override_mode` | string | No | `"fallback"` (default: `mod.json` fills missing upstream fields) or `"override"` (`mod.json` replaces upstream fields). |
+| `override_mode` | string | No | `"fallback"` (default: `mod.json` fills missing upstream fields) or `"override"` (`mod.json` replaces upstream fields, and an invalid upstream value for a replaced field is reported as a note rather than failing the build). |
 | `info` / `overrides` | object | No | Hub-level metadata overrides/fallbacks (`name`, `author`, `summary`, `description`, `homepage_url`, `icon_url`, `icon`, `tags`, `license`, `screenshots`, `links`, `dependencies`, `min_launcher_version`). |
 | `release_assets` | object | No | Override or default asset rules (`include`, `exclude`, `labels`, `abis`). |
 | `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
