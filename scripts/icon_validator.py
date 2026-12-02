@@ -1,20 +1,22 @@
-"""Icon format, structural integrity, resolution, and ClamAV virus validation."""
+"""Icon format, structural integrity, normalization, duplicate hashing, and optional ClamAV checks."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 try:
     from PIL import Image, ImageOps
@@ -22,26 +24,22 @@ except ImportError:  # pragma: no cover - optional in stripped local envs
     Image = None
     ImageOps = None
 
-try:  # Registers JXL codec with Pillow when pillow-jxl-plugin is installed.
-    import pillow_jxl  # noqa: F401
-    HAS_JXL_DECODER = True
-except ImportError:
-    HAS_JXL_DECODER = False
 
-
-SUPPORTED_ICON_FORMATS = ("png", "jpeg", "jpegxl", "avif", "webp")
-LOCAL_ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg", ".avif", ".jxl")
+# Matches Glide 5 / Android API 28+ icon support (static PNG, WebP, and JPEG only).
+SUPPORTED_ICON_FORMATS = ("png", "webp", "jpeg")
+LOCAL_ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg")
 DEFAULT_MAX_BYTES = 1024 * 1024  # 1 MiB hard cap
-DEFAULT_WARN_BYTES = 256 * 1024  # 256 KiB soft warning
+DEFAULT_NOTE_BYTES = 256 * 1024  # 256 KiB advisory threshold
 DEFAULT_MIN_DIM = 32
 DEFAULT_MAX_DIM = 1024
-DEFAULT_WARN_DIM = 512
+DEFAULT_NOTE_DIM = 512
+DEFAULT_NORMALIZED_MAX_DIM = 512
 DEFAULT_MAX_METADATA_BYTES = 64 * 1024
 DEFAULT_FETCH_LIMIT = 2 * 1024 * 1024
 
 _SCRIPT_MARKERS = (b"<svg", b"<script", b"<!doctype", b"<html", b"javascript:")
 _EXEC_SIGNATURES = (b"\x7fELF", b"PK\x03\x04", b"\xca\xfe\xba\xbe", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf")
-_ALLOWED_AVIF_BRANDS = {b"avif", b"avis"}
+_PIL_LOCK = threading.Lock()
 
 
 @dataclass
@@ -55,8 +53,10 @@ class IconValidationResult:
     height: Optional[int] = None
     byte_size: int = 0
     clamav_status: str = "not-run"
+    notes: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    raw_bytes: Optional[bytes] = field(default=None, repr=False)
 
     def add_error(self, message: str) -> None:
         self.ok = False
@@ -65,28 +65,44 @@ class IconValidationResult:
     def add_warning(self, message: str) -> None:
         self.warnings.append(message)
 
+    def add_note(self, message: str) -> None:
+        self.notes.append(message)
+
+
+@dataclass
+class NormalizedIcon:
+    """Canonical stripped and re-encoded icon ready for hub hosting."""
+
+    data: bytes
+    ext: str
+    fmt: str
+    width: int
+    height: int
+    sha256: str
+    dhash: str
+
+
+class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
+    """Reject non-HTTPS redirect targets before following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlparse(newurl)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError(f"Icon URL redirected to non-HTTPS destination: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_HTTPS_OPENER = build_opener(_HttpsOnlyRedirectHandler)
+
 
 def detect_image_format(data: bytes) -> Optional[str]:
-    """Identify image format strictly from magic bytes."""
+    """Identify supported static icon format strictly from magic bytes."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
         return "jpeg"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
-    if data.startswith(b"\x00\x00\x00\x0cJXL \r\n\x87\n") or data.startswith(b"\xff\x0a"):
-        return "jpegxl"
-    if len(data) >= 12 and data[4:8] == b"ftyp":
-        major = data[8:12]
-        ftyp_size = struct.unpack(">I", data[:4])[0]
-        ftyp_end = min(len(data), ftyp_size)
-        brands = {major}
-        for pos in range(16, ftyp_end - 3, 4):
-            brands.add(data[pos : pos + 4])
-        if brands & _ALLOWED_AVIF_BRANDS:
-            return "avif"
-        if b"jxl " in brands:
-            return "jpegxl"
     return None
 
 
@@ -133,6 +149,10 @@ def _validate_png_structure(data: bytes, result: IconValidationResult) -> None:
                 return
             seen_ihdr = True
 
+        if ctype == b"acTL":
+            result.add_error("Animated PNG (APNG) icons are not supported")
+            return
+
         if ctype in (b"tEXt", b"zTXt", b"iTXt", b"eXIf"):
             metadata_bytes += length
             issue = _contains_suspicious_payload(payload)
@@ -154,12 +174,12 @@ def _validate_png_structure(data: bytes, result: IconValidationResult) -> None:
     trailing = data[offset:]
     if trailing:
         if len(trailing) <= 16 and all(b in (0, 9, 10, 13, 32) for b in trailing):
-            result.add_warning(f"PNG has {len(trailing)} trailing padding byte(s) after IEND")
+            result.add_note(f"PNG has {len(trailing)} trailing padding byte(s) after IEND")
         else:
             result.add_error(f"PNG has {len(trailing)} trailing bytes after IEND (possible polyglot)")
             return
     if metadata_bytes > DEFAULT_MAX_METADATA_BYTES:
-        result.add_warning(f"PNG metadata chunks are large ({metadata_bytes} bytes)")
+        result.add_note(f"PNG metadata chunks are large ({metadata_bytes} bytes)")
 
 
 def _validate_jpeg_structure(data: bytes, result: IconValidationResult) -> None:
@@ -228,7 +248,7 @@ def _validate_jpeg_structure(data: bytes, result: IconValidationResult) -> None:
         result.add_error(f"JPEG has {len(trailing)} unexpected trailing bytes after EOI (possible polyglot)")
         return
     if metadata_bytes > DEFAULT_MAX_METADATA_BYTES:
-        result.add_warning(f"JPEG metadata segments are large ({metadata_bytes} bytes)")
+        result.add_note(f"JPEG metadata segments are large ({metadata_bytes} bytes)")
 
 
 def _validate_webp_structure(data: bytes, result: IconValidationResult) -> None:
@@ -254,6 +274,9 @@ def _validate_webp_structure(data: bytes, result: IconValidationResult) -> None:
         if payload_start + padded > len(data):
             result.add_error(f"WebP chunk {fourcc!r} extends beyond RIFF bounds")
             return
+        if fourcc in (b"ANIM", b"ANMF"):
+            result.add_error("Animated WebP icons are not supported")
+            return
         if fourcc in (b"VP8 ", b"VP8L", b"VP8X"):
             seen_image_chunk = True
         if fourcc in (b"EXIF", b"XMP "):
@@ -271,65 +294,7 @@ def _validate_webp_structure(data: bytes, result: IconValidationResult) -> None:
         result.add_error("WebP contains no VP8/VP8L/VP8X image chunk")
         return
     if metadata_bytes > DEFAULT_MAX_METADATA_BYTES:
-        result.add_warning(f"WebP metadata chunks are large ({metadata_bytes} bytes)")
-
-
-def _validate_isobmff_structure(data: bytes, fmt: str, result: IconValidationResult) -> None:
-    offset = 0
-    n = len(data)
-    boxes: list[bytes] = []
-    metadata_bytes = 0
-
-    while offset < n:
-        if offset + 8 > n:
-            result.add_error(f"{fmt.upper()} has truncated box header at offset {offset}")
-            return
-        size = struct.unpack(">I", data[offset : offset + 4])[0]
-        btype = data[offset + 4 : offset + 8]
-        header_len = 8
-        if size == 1:
-            if offset + 16 > n:
-                result.add_error(f"{fmt.upper()} extended box {btype!r} truncated")
-                return
-            size = struct.unpack(">Q", data[offset + 8 : offset + 16])[0]
-            header_len = 16
-        elif size == 0:
-            result.add_error(f"{fmt.upper()} uses unbounded zero-length box {btype!r}")
-            return
-
-        if size < header_len or offset + size > n:
-            result.add_error(f"{fmt.upper()} box {btype!r} has invalid size {size}")
-            return
-
-        payload = data[offset + header_len : offset + size]
-        if btype in (b"meta", b"xml ", b"Exif", b"XMP ", b"mime"):
-            metadata_bytes += len(payload)
-            issue = _contains_suspicious_payload(payload)
-            if issue:
-                result.add_error(f"{fmt.upper()} metadata box {btype!r} {issue}")
-                return
-
-        boxes.append(btype)
-        offset += size
-
-    if offset != n:
-        result.add_error(f"{fmt.upper()} has trailing bytes after ISOBMFF container")
-        return
-
-    if fmt == "avif":
-        if not boxes or boxes[0] != b"ftyp" or b"meta" not in boxes:
-            result.add_error("AVIF container is missing required ftyp/meta boxes")
-            return
-    elif fmt == "jpegxl":
-        if len(boxes) < 2 or boxes[0] != b"JXL " or b"ftyp" not in boxes:
-            result.add_error("JPEG XL container is missing required JXL/ftyp boxes")
-            return
-        if b"jxlc" not in boxes and b"jxlp" not in boxes:
-            result.add_error("JPEG XL container has no jxlc/jxlp codestream box")
-            return
-
-    if metadata_bytes > DEFAULT_MAX_METADATA_BYTES * 4:
-        result.add_warning(f"{fmt.upper()} metadata boxes are large ({metadata_bytes} bytes)")
+        result.add_note(f"WebP metadata chunks are large ({metadata_bytes} bytes)")
 
 
 def _validate_container_structure(data: bytes, fmt: str, result: IconValidationResult) -> None:
@@ -339,21 +304,6 @@ def _validate_container_structure(data: bytes, fmt: str, result: IconValidationR
         _validate_jpeg_structure(data, result)
     elif fmt == "webp":
         _validate_webp_structure(data, result)
-    elif fmt == "avif":
-        _validate_isobmff_structure(data, "avif", result)
-    elif fmt == "jpegxl":
-        if data.startswith(b"\x00\x00\x00\x0cJXL \r\n\x87\n"):
-            _validate_isobmff_structure(data, "jpegxl", result)
-        elif data.startswith(b"\xff\x0a"):
-            if len(data) < 16:
-                result.add_error("JPEG XL codestream is too small to be valid")
-                return
-            issue = _contains_suspicious_payload(data)
-            if issue:
-                result.add_error(f"JPEG XL codestream {issue}")
-                return
-        else:
-            result.add_error("Unrecognized JPEG XL header")
 
 
 def _decode_with_pillow(
@@ -363,45 +313,41 @@ def _decode_with_pillow(
     *,
     min_dim: int,
     max_dim: int,
-    warn_dim: int,
-    require_all_decoders: bool,
+    note_dim: int,
+    require_pillow: bool,
 ) -> None:
     if Image is None:
-        if require_all_decoders:
+        if require_pillow:
             result.add_error("Pillow is required to decode and verify image pixels")
         else:
-            result.add_warning("Pillow is not installed locally; pixel decode check skipped")
+            result.add_note("Pillow is not installed locally; pixel decode check skipped")
         return
 
-    if fmt == "jpegxl" and not HAS_JXL_DECODER:
-        if require_all_decoders:
-            result.add_error("pillow-jxl-plugin is required to decode JPEG XL icons")
-        else:
-            result.add_warning("pillow-jxl-plugin is not installed locally; JPEG XL pixel decode skipped")
-        return
+    with _PIL_LOCK:
+        previous_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_dim * max_dim * 4
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                img.verify()
+            with Image.open(io.BytesIO(data)) as img:
+                if ImageOps is not None:
+                    img = ImageOps.exif_transpose(img)
+                img.load()
+                if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+                    result.add_error("Animated icons are not supported")
+                    return
+                width, height = img.size
+                pil_format = (img.format or "").lower()
+        except Image.DecompressionBombError as error:
+            result.add_error(f"Image exceeds safe decompression pixel limit: {error}")
+            return
+        except Exception as error:
+            result.add_error(f"Image pixel decode failed ({fmt}): {error}")
+            return
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_limit
 
-    previous_limit = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = max_dim * max_dim * 4
-    try:
-        with Image.open(io.BytesIO(data)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(data)) as img:
-            if ImageOps is not None:
-                img = ImageOps.exif_transpose(img)
-            img.load()
-            width, height = img.size
-            pil_format = (img.format or "").lower()
-    except Image.DecompressionBombError as error:
-        result.add_error(f"Image exceeds safe decompression pixel limit: {error}")
-        return
-    except Exception as error:
-        result.add_error(f"Image pixel decode failed ({fmt}): {error}")
-        return
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous_limit
-
-    expected_pil = {"png": "png", "jpeg": "jpeg", "webp": "webp", "avif": "avif", "jpegxl": "jxl"}
-    if pil_format and pil_format not in {expected_pil[fmt], fmt}:
+    if pil_format and pil_format != fmt:
         result.add_error(f"Container format {fmt} does not match decoded format {pil_format}")
         return
 
@@ -412,13 +358,85 @@ def _decode_with_pillow(
         result.add_error(f"Icon resolution {width}x{height} is below minimum {min_dim}x{min_dim}")
     elif width > max_dim or height > max_dim:
         result.add_error(f"Icon resolution {width}x{height} exceeds maximum {max_dim}x{max_dim}")
-    elif width > warn_dim or height > warn_dim:
-        result.add_warning(f"Icon resolution {width}x{height} is larger than recommended {warn_dim}x{warn_dim}")
+    elif width > note_dim or height > note_dim:
+        result.add_note(f"Icon resolution {width}x{height} exceeds recommended {note_dim}x{note_dim}")
+
+    if fmt == "jpeg":
+        result.add_note("JPEG icon has no alpha channel; PNG or WebP is recommended")
 
     if width > 0 and height > 0:
         ratio = max(width, height) / min(width, height)
         if ratio > 1.5:
-            result.add_warning(f"Icon aspect ratio {width}x{height} is not near-square")
+            result.add_note(f"Icon aspect ratio {width}x{height} is not near-square")
+
+
+def compute_dhash(img: "Image.Image", hash_size: int = 8) -> str:
+    """Compute a 64-bit difference hash (dHash) for near-duplicate icon detection."""
+    gray = img.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
+    pixels = list(gray.get_flattened_data() if hasattr(gray, "get_flattened_data") else gray.getdata())
+    bits = 0
+    for row in range(hash_size):
+        offset = row * (hash_size + 1)
+        for col in range(hash_size):
+            bits = (bits << 1) | (1 if pixels[offset + col] > pixels[offset + col + 1] else 0)
+    return f"{bits:016x}"
+
+
+def dhash_distance(hex_a: str, hex_b: str) -> int:
+    """Hamming distance between two 64-bit hex dHashes."""
+    return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
+
+
+def normalize_icon_bytes(
+    data: bytes,
+    *,
+    max_dim: int = DEFAULT_NORMALIZED_MAX_DIM,
+    output_format: str = "webp",
+) -> NormalizedIcon:
+    """Decode, strip all metadata, resize to <= max_dim, and re-encode cleanly."""
+    if Image is None:
+        raise RuntimeError("Pillow is required to normalize icons")
+
+    target_fmt = output_format.lower()
+    if target_fmt not in ("png", "webp"):
+        raise ValueError("output_format must be 'png' or 'webp'")
+
+    with _PIL_LOCK:
+        previous_limit = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = DEFAULT_MAX_DIM * DEFAULT_MAX_DIM * 4
+        try:
+            with Image.open(io.BytesIO(data)) as img:
+                if ImageOps is not None:
+                    img = ImageOps.exif_transpose(img)
+                img.load()
+                if img.mode not in ("RGB", "RGBA"):
+                    has_alpha = "A" in img.getbands() or "transparency" in img.info
+                    img = img.convert("RGBA" if has_alpha else "RGB")
+                if max(img.size) > max_dim:
+                    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                width, height = img.size
+                dhash = compute_dhash(img)
+                out = io.BytesIO()
+                if target_fmt == "webp":
+                    img.save(out, format="WEBP", quality=90, method=6)
+                    ext = "webp"
+                else:
+                    img.save(out, format="PNG", optimize=True)
+                    ext = "png"
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_limit
+
+    encoded = out.getvalue()
+    digest = hashlib.sha256(encoded).hexdigest()
+    return NormalizedIcon(
+        data=encoded,
+        ext=ext,
+        fmt=target_fmt,
+        width=width,
+        height=height,
+        sha256=digest,
+        dhash=dhash,
+    )
 
 
 def _scan_with_clamav(
@@ -479,16 +497,16 @@ def validate_icon_bytes(
     expected_ext: Optional[str] = None,
     file_path: Optional[Path] = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
-    warn_bytes: int = DEFAULT_WARN_BYTES,
+    note_bytes: int = DEFAULT_NOTE_BYTES,
     min_dim: int = DEFAULT_MIN_DIM,
     max_dim: int = DEFAULT_MAX_DIM,
-    warn_dim: int = DEFAULT_WARN_DIM,
-    run_clamav: bool = True,
+    note_dim: int = DEFAULT_NOTE_DIM,
+    run_clamav: bool = False,
     require_clamav: bool = False,
-    require_all_decoders: bool = False,
+    require_pillow: bool = False,
     is_local_repo_icon: bool = False,
 ) -> IconValidationResult:
-    """Validate icon bytes for allowed formats, polyglots, resolution, and malware."""
+    """Validate icon bytes for Glide-compatible formats, polyglots, resolution, and optional AV."""
     result = IconValidationResult(source=source, byte_size=len(data))
 
     if not data:
@@ -497,8 +515,8 @@ def validate_icon_bytes(
     if len(data) > max_bytes:
         result.add_error(f"Icon size {len(data)} bytes exceeds maximum {max_bytes} bytes")
         return result
-    if len(data) > warn_bytes:
-        result.add_warning(f"Icon size {len(data)} bytes exceeds recommended {warn_bytes} bytes")
+    if len(data) > note_bytes:
+        result.add_note(f"Icon size {len(data)} bytes exceeds recommended {note_bytes} bytes")
 
     lead_issue = _contains_suspicious_payload(data[:4096], check_leading_pe=True)
     if lead_issue:
@@ -508,7 +526,7 @@ def validate_icon_bytes(
     fmt = detect_image_format(data)
     if fmt is None:
         result.add_error(
-            "Unsupported or invalid image format; allowed formats are PNG, JPEG, JPEG XL, AVIF, and WebP"
+            "Unsupported or invalid image format; allowed formats are static PNG, WebP, and JPEG"
         )
         return result
     result.detected_format = fmt
@@ -518,8 +536,6 @@ def validate_icon_bytes(
             ".png": "png",
             ".jpg": "jpeg",
             ".jpeg": "jpeg",
-            ".jxl": "jpegxl",
-            ".avif": "avif",
             ".webp": "webp",
         }
         mapped = ext_map.get(expected_ext.lower())
@@ -529,11 +545,6 @@ def validate_icon_bytes(
                 result.add_error(msg)
             else:
                 result.add_warning(msg)
-
-    if is_local_repo_icon and fmt in ("jpegxl", "avif"):
-        result.add_warning(
-            f"Local icon uses {fmt.upper()}; PNG or WebP is recommended for older Android/LeviLauncher compatibility"
-        )
 
     _validate_container_structure(data, fmt, result)
     if not result.ok:
@@ -545,13 +556,17 @@ def validate_icon_bytes(
         result,
         min_dim=min_dim,
         max_dim=max_dim,
-        warn_dim=warn_dim,
-        require_all_decoders=require_all_decoders,
+        note_dim=note_dim,
+        require_pillow=require_pillow,
     )
+    if not result.ok:
+        return result
 
-    if run_clamav:
+    if run_clamav or require_clamav:
         _scan_with_clamav(data, file_path, result, require_clamav=require_clamav)
 
+    if result.ok:
+        result.raw_bytes = data
     return result
 
 
@@ -590,16 +605,12 @@ def validate_icon_url(
     req = Request(
         url,
         headers={
-            "Accept": "image/png,image/jpeg,image/webp,image/avif,image/jxl,image/*;q=0.8",
+            "Accept": "image/png,image/webp,image/jpeg,image/*;q=0.8",
             "User-Agent": "LeviModHub-icon-validator",
         },
     )
     try:
-        with urlopen(req, timeout=timeout) as response:
-            if urlparse(response.geturl()).scheme != "https":
-                res = IconValidationResult(source=url)
-                res.add_error("Icon URL redirected to non-HTTPS destination")
-                return res
+        with _HTTPS_OPENER.open(req, timeout=timeout) as response:
             content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if content_type == "image/svg+xml" or content_type.startswith("text/"):
                 res = IconValidationResult(source=url)
@@ -614,11 +625,12 @@ def validate_icon_url(
         res = IconValidationResult(source=url)
         res.add_error(f"HTTP {error.code} fetching icon")
         return res
-    except URLError as error:
+    except (URLError, TimeoutError, OSError, ValueError) as error:
         res = IconValidationResult(source=url)
-        res.add_error(f"Network error fetching icon: {error.reason}")
+        reason = getattr(error, "reason", error)
+        res.add_error(f"Network error fetching icon: {reason}")
         return res
 
     ext = Path(parsed.path).suffix.lower()
-    expected_ext = ext if ext in {".png", ".jpg", ".jpeg", ".jxl", ".avif", ".webp"} else None
+    expected_ext = ext if ext in {".png", ".jpg", ".jpeg", ".webp"} else None
     return validate_icon_bytes(data, url, expected_ext=expected_ext, **kwargs)

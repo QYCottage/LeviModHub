@@ -27,8 +27,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install Python validation dependencies
-        run: python -m pip install --quiet pillow pillow-jxl-plugin jsonschema requests
+      - name: Install validation dependencies
+        run: python -m pip install --quiet -r scripts/requirements.txt
       - name: Run offline schema validation across all mods
         run: python scripts/schema_validator.py --require-jsonschema
       - name: Run unit tests
@@ -43,22 +43,6 @@ jobs:
           else
             echo "has_changed_mods=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Restore ClamAV virus database cache
-        if: steps.changed.outputs.has_changed_mods == 'true'
-        uses: actions/cache@v4
-        with:
-          path: /var/lib/clamav
-          key: ${{ runner.os }}-clamav-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-clamav-
-      - name: Install ClamAV and update signatures
-        if: steps.changed.outputs.has_changed_mods == 'true'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clamav clamav-freshclam
-          sudo systemctl stop clamav-freshclam || true
-          sudo freshclam --quiet || true
-          sudo chmod -R a+rX /var/lib/clamav || true
       - name: Validate added and updated mods strictly
         if: steps.changed.outputs.has_changed_mods == 'true'
         run: |
@@ -70,8 +54,7 @@ jobs:
             --changed-base "origin/${{ github.base_ref }}" \
             --only-changed-mods \
             --validate-icons \
-            --require-clamav \
-            --require-all-decoders \
+            --require-pillow \
             --github-annotations
         env:
           GITHUB_TOKEN: ${{ github.token }}

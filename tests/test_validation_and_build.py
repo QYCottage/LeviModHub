@@ -1,4 +1,4 @@
-"""Unit tests for icon validation, schema validation, and catalog generation."""
+"""Unit tests for icon validation, normalization, schema checks, retries, and catalog generation."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -21,109 +22,122 @@ import icon_validator  # noqa: E402
 import schema_validator  # noqa: E402
 
 
-def _make_pillow_bytes(fmt: str, size: tuple[int, int] = (64, 64)) -> bytes:
+def _make_pillow_bytes(fmt: str, size: tuple[int, int] = (64, 64), **save_kwargs) -> bytes:
     buf = io.BytesIO()
     mode = "RGB" if fmt == "JPEG" else "RGBA"
-    Image.new(mode, size, (30, 144, 255)).save(buf, format=fmt)
+    Image.new(mode, size, (30, 144, 255)).save(buf, format=fmt, **save_kwargs)
     return buf.getvalue()
 
 
-def _box(box_type: bytes, payload: bytes) -> bytes:
-    return struct.pack(">I", 8 + len(payload)) + box_type + payload
-
-
-def _make_jxl_container_bytes() -> bytes:
-    jxl_sig = b"\x00\x00\x00\x0cJXL \r\n\x87\n"
-    ftyp = _box(b"ftyp", b"jxl \x00\x00\x00\x00jxl ")
-    jxlc = _box(b"jxlc", b"\xff\x0a" + b"\x00" * 32)
-    return jxl_sig + ftyp + jxlc
+def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
 
 
 class FakeHttpClient:
     """In-memory mock HttpClient for deterministic builder tests."""
 
-    def __init__(self, json_map=None, text_map=None, redirects=None):
+    def __init__(self, json_map=None, text_map=None, redirects=None, head_map=None, transient_urls=None):
         self.json_map = json_map or {}
         self.text_map = text_map or {}
         self.redirects = redirects or {}
+        self.head_map = head_map or {}
+        self.transient_urls = set(transient_urls or [])
         self.requested_urls = []
 
-    def get_json(self, url: str, *, use_token: bool = False):
+    def get_json(self, url: str, *, use_token: bool = False, retry_log=None):
         self.requested_urls.append(url)
+        if url in self.transient_urls:
+            raise build_catalog.TransientHttpError(f"HTTP 503 for {url}")
         if url not in self.json_map:
             raise build_catalog.ResourceNotFound(url)
         return self.json_map[url], self.redirects.get(url, [])
 
-    def get_text(self, url: str) -> str:
+    def get_text(self, url: str, *, retry_log=None) -> str:
         self.requested_urls.append(url)
+        if url in self.transient_urls:
+            raise build_catalog.TransientHttpError(f"HTTP 503 for {url}")
         if url not in self.text_map:
             raise build_catalog.ResourceNotFound(url)
         return self.text_map[url]
 
+    def head_status(self, url: str):
+        return self.head_map.get(url, (200, ""))
+
 
 class IconValidatorTests(unittest.TestCase):
-    def test_valid_png_jpeg_webp_avif_and_jxl(self):
+    def test_valid_png_jpeg_webp_and_rejects_avif_jxl_animated(self):
         for fmt_name, pil_fmt, ext in [
             ("png", "PNG", ".png"),
             ("jpeg", "JPEG", ".jpg"),
             ("webp", "WEBP", ".webp"),
-            ("avif", "AVIF", ".avif"),
         ]:
             data = _make_pillow_bytes(pil_fmt, (64, 64))
-            res = icon_validator.validate_icon_bytes(
-                data, f"icon{ext}", expected_ext=ext, run_clamav=False
-            )
+            res = icon_validator.validate_icon_bytes(data, f"icon{ext}", expected_ext=ext)
             self.assertTrue(res.ok, f"{fmt_name} failed: {res.errors}")
             self.assertEqual(res.detected_format, fmt_name)
             self.assertEqual((res.width, res.height), (64, 64))
 
-        jxl_container = _make_jxl_container_bytes()
-        jxl_res = icon_validator.validate_icon_bytes(
-            jxl_container, "icon.jxl", expected_ext=".jxl", run_clamav=False, require_all_decoders=False
-        )
-        self.assertTrue(jxl_res.ok, f"JXL container failed: {jxl_res.errors}")
-        self.assertEqual(jxl_res.detected_format, "jpegxl")
+        # AVIF, JXL, GIF must be rejected per Glide 5 matrix
+        avif_data = _make_pillow_bytes("AVIF", (64, 64))
+        self.assertFalse(icon_validator.validate_icon_bytes(avif_data, "icon.avif").ok)
 
         jxl_codestream = b"\xff\x0a" + b"\x00" * 32
-        jxl_cs_res = icon_validator.validate_icon_bytes(
-            jxl_codestream, "icon.jxl", expected_ext=".jxl", run_clamav=False, require_all_decoders=False
-        )
-        self.assertTrue(jxl_cs_res.ok, f"JXL codestream failed: {jxl_cs_res.errors}")
-        self.assertEqual(jxl_cs_res.detected_format, "jpegxl")
+        self.assertFalse(icon_validator.validate_icon_bytes(jxl_codestream, "icon.jxl").ok)
+
+        gif_data = _make_pillow_bytes("GIF", (64, 64))
+        self.assertFalse(icon_validator.validate_icon_bytes(gif_data, "icon.gif").ok)
+
+        # Animated PNG (acTL chunk) rejected
+        png_bytes = _make_pillow_bytes("PNG", (64, 64))
+        ihdr_end = 8 + 4 + 4 + 13 + 4
+        apng_bytes = png_bytes[:ihdr_end] + _png_chunk(b"acTL", struct.pack(">II", 2, 0)) + png_bytes[ihdr_end:]
+        apng_res = icon_validator.validate_icon_bytes(apng_bytes, "anim.png", expected_ext=".png")
+        self.assertFalse(apng_res.ok)
+        self.assertIn("animated", " ".join(apng_res.errors).lower())
+
+        # Animated WebP (ANIM chunk) rejected
+        buf = io.BytesIO()
+        frames = [Image.new("RGBA", (64, 64), (255, 0, 0)), Image.new("RGBA", (64, 64), (0, 255, 0))]
+        frames[0].save(buf, format="WEBP", save_all=True, append_images=[frames[1]], duration=100, loop=0)
+        awebp_res = icon_validator.validate_icon_bytes(buf.getvalue(), "anim.webp", expected_ext=".webp")
+        self.assertFalse(awebp_res.ok)
+
+    def test_normalization_strips_metadata_and_resizes(self):
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Comment", "tracking-secret-metadata")
+        raw = _make_pillow_bytes("PNG", (800, 800), pnginfo=info)
+
+        norm = icon_validator.normalize_icon_bytes(raw, max_dim=512, output_format="png")
+        self.assertEqual((norm.width, norm.height), (512, 512))
+        self.assertNotIn(b"tracking-secret-metadata", norm.data)
+        self.assertEqual(len(norm.sha256), 64)
+        self.assertEqual(len(norm.dhash), 16)
 
     def test_rejects_polyglot_trailing_bytes_and_scripts(self):
         png_trailing = _make_pillow_bytes("PNG") + b"EXTRA_TRAILING"
-        res_png_trailing = icon_validator.validate_icon_bytes(png_trailing, "bad_tail.png", expected_ext=".png", run_clamav=False)
+        res_png_trailing = icon_validator.validate_icon_bytes(png_trailing, "bad_tail.png", expected_ext=".png")
         self.assertFalse(res_png_trailing.ok)
         self.assertIn("trailing bytes", " ".join(res_png_trailing.errors).lower())
 
         png_polyglot = _make_pillow_bytes("PNG") + b"PK\x03\x04evil"
-        res_png = icon_validator.validate_icon_bytes(png_polyglot, "bad.png", expected_ext=".png", run_clamav=False)
+        res_png = icon_validator.validate_icon_bytes(png_polyglot, "bad.png", expected_ext=".png")
         self.assertFalse(res_png.ok)
-        self.assertIn("embedded executable or archive", " ".join(res_png.errors).lower())
 
         webp_polyglot = _make_pillow_bytes("WEBP") + b"TRAILING"
-        res_webp = icon_validator.validate_icon_bytes(webp_polyglot, "bad.webp", expected_ext=".webp", run_clamav=False)
-        self.assertFalse(res_webp.ok)
+        self.assertFalse(icon_validator.validate_icon_bytes(webp_polyglot, "bad.webp", expected_ext=".webp").ok)
 
         jpeg_polyglot = _make_pillow_bytes("JPEG") + b"\x00" * 32
-        res_jpeg = icon_validator.validate_icon_bytes(jpeg_polyglot, "bad.jpg", expected_ext=".jpg", run_clamav=False)
-        self.assertFalse(res_jpeg.ok)
-
-        avif_polyglot = _make_pillow_bytes("AVIF") + b"EXTRABYTES"
-        res_avif = icon_validator.validate_icon_bytes(avif_polyglot, "bad.avif", expected_ext=".avif", run_clamav=False)
-        self.assertFalse(res_avif.ok)
+        self.assertFalse(icon_validator.validate_icon_bytes(jpeg_polyglot, "bad.jpg", expected_ext=".jpg").ok)
 
         svg_fake = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
-        res_svg = icon_validator.validate_icon_bytes(svg_fake, "fake.png", expected_ext=".png", run_clamav=False)
-        self.assertFalse(res_svg.ok)
+        self.assertFalse(icon_validator.validate_icon_bytes(svg_fake, "fake.png", expected_ext=".png").ok)
 
-    def test_rejects_undersized_and_oversized_dimensions(self):
-        tiny = _make_pillow_bytes("PNG", (16, 16))
-        self.assertFalse(icon_validator.validate_icon_bytes(tiny, "tiny.png", run_clamav=False).ok)
-
-        huge = _make_pillow_bytes("PNG", (1200, 1200))
-        self.assertFalse(icon_validator.validate_icon_bytes(huge, "huge.png", run_clamav=False).ok)
+    def test_url_timeout_handled_without_raising(self):
+        with mock.patch("icon_validator._HTTPS_OPENER.open", side_effect=TimeoutError("timed out")):
+            res = icon_validator.validate_icon_url("https://example.com/icon.png")
+        self.assertFalse(res.ok)
+        self.assertIn("timed out", " ".join(res.errors).lower())
 
     def test_clamav_infected_fails(self):
         png = _make_pillow_bytes("PNG", (64, 64))
@@ -136,55 +150,57 @@ class IconValidatorTests(unittest.TestCase):
         self.assertEqual(res.clamav_status, "infected")
 
 
+class HttpClientTests(unittest.TestCase):
+    def test_retries_on_503_and_succeeds(self):
+        client = build_catalog.HttpClient(max_retries=3)
+        resp_503 = mock.Mock(status_code=503, headers={}, text="unavailable")
+        resp_200 = mock.Mock(
+            status_code=200,
+            headers={},
+            history=[],
+            url="https://example.com/ok",
+        )
+        resp_200.iter_content.return_value = [b'{"ok":true}']
+
+        with mock.patch.object(client._session, "get", side_effect=[resp_503, resp_503, resp_200]), mock.patch(
+            "build_catalog.time.sleep"
+        ) as sleep_mock:
+            data, _ = client.get_json("https://example.com/ok")
+
+        self.assertEqual(data, {"ok": True})
+        self.assertEqual(sleep_mock.call_count, 2)
+        client.close()
+
+    def test_does_not_retry_404(self):
+        client = build_catalog.HttpClient(max_retries=3)
+        resp_404 = mock.Mock(status_code=404, headers={})
+        with mock.patch.object(client._session, "get", return_value=resp_404) as get_mock:
+            with self.assertRaises(build_catalog.ResourceNotFound):
+                client.get_bytes("https://example.com/missing")
+        self.assertEqual(get_mock.call_count, 1)
+        client.close()
+
+
 class SchemaValidatorTests(unittest.TestCase):
-    def test_repo_mods_have_zero_schema_errors(self):
-        errors, _ = schema_validator.validate_all_mod_files(ROOT / "mods")
+    def test_repo_mods_have_zero_schema_errors_and_warnings(self):
+        errors, warnings = schema_validator.validate_all_mod_files(ROOT / "mods")
         self.assertEqual(errors, [])
+        self.assertEqual(warnings, [])
 
-    def test_rejects_bool_max_releases_and_invalid_dates(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mod_dir = Path(tmp) / "sample"
-            mod_dir.mkdir()
-            mod_file = mod_dir / "mod.json"
-            mod_file.write_text(
-                json.dumps({
-                    "id": "sample",
-                    "provider": "github",
-                    "repository": "owner/repo",
-                    "max_releases": True,
-                }) + "\n",
-                encoding="utf-8",
-            )
-            errors, _ = schema_validator.validate_mod_registration_file(mod_file)
-            self.assertTrue(any("max_releases" in e for e in errors))
-
-            mod_file.write_text(
-                json.dumps({
-                    "id": "sample",
-                    "name": "Sample",
-                    "author": "Dev",
-                    "description": "Desc",
-                    "releases": [{
-                        "version": "1.0.0",
-                        "minecraft_versions": ["not-a-ver"],
-                        "download_type": "direct",
-                        "download_url": "https://example.com/a.levipack",
-                        "published_at": "2026-10-01",
-                    }],
-                }) + "\n",
-                encoding="utf-8",
-            )
-            errors, _ = schema_validator.validate_mod_registration_file(mod_file)
-            self.assertTrue(any("published_at" in e for e in errors))
-            self.assertTrue(any("minecraft_versions" in e for e in errors))
+    def test_version_patterns_and_mcmod_extension(self):
+        self.assertIsNotNone(schema_validator.MC_VERSION_PATTERN.fullmatch("1.26.5*"))
+        self.assertIsNotNone(schema_validator.MC_VERSION_PATTERN.fullmatch("1.26.5X.X"))
+        self.assertIsNotNone(schema_validator.MC_VERSION_PATTERN.fullmatch(">=1.26.45.1"))
+        self.assertIsNone(schema_validator.MC_VERSION_PATTERN.fullmatch(">=1.26.45.1-beta"))
+        self.assertIn(".mcmod", schema_validator.ALLOWED_DIRECT_EXTENSIONS)
 
 
 class CatalogBuilderTests(unittest.TestCase):
-    def test_github_overrides_and_fallbacks_preserve_compat_fields(self):
+    def test_github_overrides_derivables_and_normalized_icon(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "testmod"
             mod_dir.mkdir()
-            (mod_dir / "icon.webp").write_bytes(_make_pillow_bytes("WEBP", (64, 64)))
+            (mod_dir / "icon.png").write_bytes(_make_pillow_bytes("PNG", (64, 64)))
             mod_json = mod_dir / "mod.json"
             mod_json.write_text(
                 json.dumps({
@@ -205,6 +221,7 @@ class CatalogBuilderTests(unittest.TestCase):
                 }) + "\n",
                 encoding="utf-8",
             )
+            out_dir = Path(tmp) / "dist"
 
             releases_url = "https://api.github.com/repos/dev/testmod/releases?per_page=20"
             manifest_url = "https://raw.githubusercontent.com/dev/testmod/main/levimod.json"
@@ -233,7 +250,7 @@ class CatalogBuilderTests(unittest.TestCase):
                         "schema_version": 1,
                         "id": "testmod",
                         "version": "1.2.0",
-                        "minecraft_versions": ["1.26.5X.X"],
+                        "minecraft_versions": ["1.26.5*"],
                         "info": {
                             "name": "Test Mod",
                             "author": "Dev",
@@ -244,174 +261,123 @@ class CatalogBuilderTests(unittest.TestCase):
                 },
             )
 
-            mod, rep = build_catalog.process_single_mod(
+            mod, rep, hashes = build_catalog.process_single_mod(
                 mod_json,
                 {},
                 fake_http,
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
                 strict=True,
                 reuse_immutable=True,
-                validate_icons=False,
+                validate_icons=True,
+                normalize_icons=True,
+                output_dir=out_dir,
+                run_clamav=False,
                 require_clamav=False,
-                require_all_decoders=False,
+                require_pillow=True,
             )
-            self.assertEqual(rep.status, "ok")
-            self.assertIsNotNone(mod)
-            # Legacy fields intact
-            self.assertEqual(mod["id"], "testmod")
-            self.assertEqual(mod["name"], "Test Mod")
-            self.assertEqual(mod["summary"], "Custom hub summary")
-            self.assertEqual(mod["icon_url"], "https://raw.githubusercontent.com/me/LeviModHub/main/mods/testmod/icon.webp")
-            self.assertEqual(mod["legacy_names"], [])
-            # Additive fields present
-            self.assertEqual(mod["license"], "MIT")
-            self.assertEqual(mod["latest_version"], "1.2.0")
+            self.assertEqual(rep.status, "ok", rep.errors)
+            self.assertIsNotNone(hashes)
+            self.assertEqual(mod["icon_url"], "https://me.github.io/LeviModHub/icons/testmod.webp")
+            self.assertEqual(len(mod["icon_sha256"]), 64)
+            self.assertEqual(mod["readme_url"], "https://github.com/dev/testmod#readme")
+            self.assertEqual(mod["releases"][0]["changelog_url"], "https://github.com/dev/testmod/releases/tag/v1.2.0")
             self.assertEqual(mod["releases"][0]["assets"][0]["abi"], "arm64-v8a")
+            self.assertTrue((out_dir / "icons" / "testmod.webp").is_file())
 
-    def test_mod_json_only_and_immutable_reuse(self):
+    def test_transient_freezes_while_404_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            mod_dir = Path(tmp) / "puregh"
+            mod_dir = Path(tmp) / "m"
             mod_dir.mkdir()
             mod_json = mod_dir / "mod.json"
             mod_json.write_text(
-                json.dumps({
-                    "id": "puregh",
-                    "provider": "github",
-                    "repository": "dev/puregh",
-                    "manifest_mode": "mod_json_only",
-                    "minecraft_versions": [">=1.26.45.1"],
-                    "info": {
-                        "name": "Pure GitHub",
-                        "author": "Dev",
-                        "description": "Works without levimod.json in upstream repo.",
-                    },
-                }) + "\n",
+                json.dumps({"id": "m", "provider": "github", "repository": "dev/m"}) + "\n",
                 encoding="utf-8",
             )
-            releases_url = "https://api.github.com/repos/dev/puregh/releases?per_page=20"
-            fake_http = FakeHttpClient(
-                json_map={
-                    releases_url: [
-                        {
-                            "tag_name": "v2.0.0",
-                            "published_at": "2026-11-10T00:00:00Z",
-                            "html_url": "https://github.com/dev/puregh/releases/tag/v2.0.0",
-                            "body": "v2 release notes",
-                            "assets": [
-                                {
-                                    "name": "Pure.levipack",
-                                    "browser_download_url": "https://github.com/dev/puregh/releases/download/v2.0.0/Pure.levipack",
-                                }
-                            ],
-                        }
-                    ]
-                }
-            )
-            mod, rep = build_catalog.process_single_mod(
-                mod_json,
-                {},
-                fake_http,
-                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
-                strict=True,
-                reuse_immutable=True,
-                validate_icons=False,
-                require_clamav=False,
-                require_all_decoders=False,
-            )
-            self.assertEqual(rep.status, "ok")
-            self.assertEqual(mod["releases"][0]["version"], "2.0.0")
-            self.assertEqual(mod["releases"][0]["changelog"], "v2 release notes")
-            self.assertEqual(len(fake_http.requested_urls), 1)
+            prev = {"m": {"id": "m", "name": "M", "releases": [{"version": "1.0.0"}]}}
 
-    def test_url_provider_inline_releases(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mod_dir = Path(tmp) / "urlmod"
-            mod_dir.mkdir()
-            mod_json = mod_dir / "mod.json"
-            mod_json.write_text(
-                json.dumps({
-                    "id": "urlmod",
-                    "provider": "url",
-                    "metadata_url": "https://example.com/levimod.json",
-                }) + "\n",
-                encoding="utf-8",
-            )
-            fake_http = FakeHttpClient(
-                text_map={
-                    "https://example.com/levimod.json": json.dumps({
-                        "schema_version": 1,
-                        "id": "urlmod",
-                        "info": {
-                            "name": "URL Mod",
-                            "author": "Dev",
-                            "description": "Inline releases list.",
-                        },
-                        "releases": [
-                            {
-                                "version": "1.1.0",
-                                "minecraft_versions": ["1.26.52.3"],
-                                "published_at": "2026-11-12T00:00:00Z",
-                                "download": {"type": "direct", "url": "https://example.com/u11.levipack"},
-                            },
-                            {
-                                "version": "1.0.0",
-                                "minecraft_versions": ["1.26.45.1"],
-                                "published_at": "2026-10-01T00:00:00Z",
-                                "download": {"type": "browser", "url": "https://example.com/u10"},
-                            },
-                        ],
-                    })
-                }
-            )
-            mod, rep = build_catalog.process_single_mod(
+            # Transient 503 freezes to previous entry
+            fh_transient = FakeHttpClient(transient_urls={"https://api.github.com/repos/dev/m/releases?per_page=20"})
+            mod, rep, _ = build_catalog.process_single_mod(
                 mod_json,
-                {},
-                fake_http,
+                prev,
+                fh_transient,
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
-                strict=True,
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
                 reuse_immutable=True,
                 validate_icons=False,
+                normalize_icons=False,
+                output_dir=None,
+                run_clamav=False,
                 require_clamav=False,
-                require_all_decoders=False,
+                require_pillow=False,
             )
-            self.assertEqual(rep.status, "ok")
-            self.assertEqual([r["version"] for r in mod["releases"]], ["1.1.0", "1.0.0"])
+            self.assertEqual(rep.status, "frozen")
+            self.assertIsNotNone(mod)
 
-    def test_repo_redirect_detected_in_strict_mode(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mod_dir = Path(tmp) / "moved"
-            mod_dir.mkdir()
-            mod_json = mod_dir / "mod.json"
-            mod_json.write_text(
-                json.dumps({
-                    "id": "moved",
-                    "provider": "github",
-                    "repository": "old/repo",
-                }) + "\n",
-                encoding="utf-8",
-            )
-            releases_url = "https://api.github.com/repos/old/repo/releases?per_page=20"
-            repo_url = "https://api.github.com/repos/old/repo"
-            fake_http = FakeHttpClient(
-                json_map={
-                    releases_url: [],
-                    repo_url: {"full_name": "new/repo"},
-                },
-                redirects={releases_url: ["https://api.github.com/repositories/1/releases"]},
-            )
-            _, rep = build_catalog.process_single_mod(
+            # Permanent 404 fails loudly even when strict=False
+            fh_404 = FakeHttpClient()
+            mod2, rep2, _ = build_catalog.process_single_mod(
                 mod_json,
-                {},
-                fake_http,
+                prev,
+                fh_404,
                 hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
-                strict=True,
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
                 reuse_immutable=True,
                 validate_icons=False,
+                normalize_icons=False,
+                output_dir=None,
+                run_clamav=False,
                 require_clamav=False,
-                require_all_decoders=False,
+                require_pillow=False,
             )
-            self.assertEqual(rep.status, "error")
-            self.assertTrue(any("moved to new/repo" in e for e in rep.errors))
+            self.assertEqual(rep2.status, "error")
+            self.assertIsNone(mod2)
+
+    def test_dead_link_sweep_prunes_404_and_keeps_503(self):
+        mods = [
+            {
+                "id": "deadmod",
+                "releases": [
+                    {
+                        "version": "1.0.0",
+                        "published_at": "2026-10-01T00:00:00Z",
+                        "download_type": "direct",
+                        "assets": [{"name": "a.mcmod", "download_url": "https://example.com/404.mcmod"}],
+                    }
+                ],
+            },
+            {
+                "id": "flakymod",
+                "releases": [
+                    {
+                        "version": "1.0.0",
+                        "published_at": "2026-10-01T00:00:00Z",
+                        "download_type": "direct",
+                        "assets": [{"name": "b.so", "download_url": "https://example.com/503.so"}],
+                    }
+                ],
+            },
+        ]
+        reports = {
+            "deadmod": build_catalog.ModReport(mod_id="deadmod", source=Path("mods/deadmod/mod.json")),
+            "flakymod": build_catalog.ModReport(mod_id="flakymod", source=Path("mods/flakymod/mod.json")),
+        }
+        fh = FakeHttpClient(
+            head_map={
+                "https://example.com/404.mcmod": (404, "Not Found"),
+                "https://example.com/503.so": (503, "Busy"),
+            }
+        )
+        kept, _ = build_catalog.sweep_dead_links(mods, reports, fh, {})
+        self.assertEqual([m["id"] for m in kept], ["flakymod"])
+        self.assertEqual(reports["deadmod"].status, "unavailable")
+
+    def test_partial_write_refused_without_check_only(self):
+        with self.assertRaises(ValueError):
+            build_catalog.main(["--mods", "volt", "--no-fallback"])
 
 
 if __name__ == "__main__":

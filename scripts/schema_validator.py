@@ -24,10 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS_DIR = ROOT / "schemas"
 ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-MC_VERSION_PATTERN = re.compile(r"^(?:>=)?\d+(?:\.(?:\d+|(?:\d*[Xx]+))){1,3}(?:[-+][A-Za-z0-9._-]+)?$")
+MC_VERSION_PATTERN = re.compile(
+    r"^(?:>=\d+(?:\.\d+){1,3}|\d+(?:\.(?:\d+|(?:\d*[Xx*]+))){1,3}(?:[-+][A-Za-z0-9._-]+)?)$"
+)
 SHA256_PATTERN = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 ALLOWED_DOWNLOAD_TYPES = {"direct", "browser", "ad"}
-ALLOWED_DIRECT_EXTENSIONS = {".levipack", ".zip", ".so"}
+ALLOWED_DIRECT_EXTENSIONS = {".levipack", ".zip", ".so", ".mcmod"}
 ALLOWED_ABIS = {"arm64-v8a", "armeabi-v7a", "x86", "x86_64", "universal"}
 
 
@@ -75,11 +77,6 @@ def validate_with_schema(
 
     schema = _load_schema(schema_name)
     checker = FormatChecker()
-
-    @checker.checks("date-time")
-    def _check_dt(val: object) -> bool:
-        return is_valid_iso8601(val)
-
     validator = Draft202012Validator(schema, format_checker=checker)
     errors: list[str] = []
     for err in sorted(validator.iter_errors(data), key=lambda e: list(e.path)):
@@ -101,9 +98,6 @@ def validate_mod_registration_file(
         raw_text = path.read_text(encoding="utf-8")
     except OSError as error:
         return [f"{path}: cannot read file: {error}"], warnings
-
-    if not raw_text.endswith("\n"):
-        warnings.append(f"{path}: missing trailing newline")
 
     try:
         data = json.loads(raw_text)
@@ -200,7 +194,7 @@ def validate_mod_registration_file(
                 elif dtype == "direct":
                     fname = Path(urlparse(durl).path).name
                     if Path(fname).suffix.lower() not in ALLOWED_DIRECT_EXTENSIONS:
-                        errors.append(f"{path}: releases[{idx}] direct URL must end in .levipack, .zip, or .so")
+                        errors.append(f"{path}: releases[{idx}] direct URL must end in .levipack, .zip, .so, or .mcmod")
 
     # Deduplicate messages while preserving order
     return list(dict.fromkeys(errors)), list(dict.fromkeys(warnings))

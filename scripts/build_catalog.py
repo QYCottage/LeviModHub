@@ -1,4 +1,4 @@
-"""Build, validate, and summarize the LeviModHub catalog."""
+"""Build, validate, normalize icons, sweep dead links, and summarize the LeviModHub catalog."""
 
 from __future__ import annotations
 
@@ -9,11 +9,14 @@ import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Optional
 from urllib.error import HTTPError, URLError
@@ -34,6 +37,9 @@ if str(SCRIPT_DIR) not in sys.path:
 from icon_validator import (  # noqa: E402
     LOCAL_ICON_EXTENSIONS,
     IconValidationResult,
+    dhash_distance,
+    normalize_icon_bytes,
+    validate_icon_bytes,
     validate_icon_file,
     validate_icon_url,
 )
@@ -56,6 +62,10 @@ MODS_ROOT = ROOT / "mods"
 GITHUB_API = "https://api.github.com"
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
+PER_MOD_DEADLINE_SECONDS = 45.0
+CHANGELOG_PREVIEW_LIMIT = 280
+DESCRIPTION_LIMIT = 1000
+SWEEP_OLD_SLICE_LIMIT = 50
 
 
 class ResourceNotFound(RuntimeError):
@@ -80,14 +90,57 @@ def _default_hub_raw_base() -> str:
     return "https://raw.githubusercontent.com/QYCottage/LeviModHub/main"
 
 
-class HttpClient:
-    """Thread-safe HTTP client with connection pooling, retries, and scoped GitHub auth."""
+def _default_hub_pages_base() -> str:
+    env_val = os.environ.get("HUB_PAGES_BASE", "").strip()
+    if env_val:
+        return env_val.rstrip("/")
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if repo and "/" in repo:
+        owner, name = repo.split("/", 1)
+        return f"https://{owner.lower()}.github.io/{name}"
+    return "https://qycottage.github.io/LeviModHub"
 
-    def __init__(self, github_token: str = "", timeout: int = 25, max_retries: int = 3) -> None:
+
+def _parse_retry_delay(
+    attempt: int,
+    retry_after: Optional[str],
+    ratelimit_remaining: Optional[str],
+    ratelimit_reset: Optional[str],
+) -> float:
+    base_delay = min(8.0, 0.5 * (2 ** attempt)) + random.uniform(0.1, 0.5)
+    if retry_after:
+        raw = retry_after.strip()
+        if raw.isdigit():
+            return min(15.0, max(base_delay, float(raw)))
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = (dt - datetime.now(timezone.utc)).total_seconds()
+            if delta > 0:
+                return min(15.0, max(base_delay, delta))
+        except (TypeError, ValueError):
+            pass
+    if ratelimit_remaining == "0" and ratelimit_reset and ratelimit_reset.isdigit():
+        delta = float(ratelimit_reset) - time.time()
+        if delta > 0:
+            return min(15.0, max(base_delay, delta))
+    return base_delay
+
+
+class HttpClient:
+    """Thread-safe HTTP client with per-host semaphores, pooling, and bounded retries."""
+
+    def __init__(self, github_token: str = "", timeout: int = 20, max_retries: int = 3) -> None:
         self.github_token = github_token.strip()
         self.timeout = timeout
         self.max_retries = max_retries
         self._session = None
+        self._semaphores_lock = threading.Lock()
+        self._host_semaphores: dict[str, threading.Semaphore] = {
+            "api.github.com": threading.Semaphore(4),
+            "raw.githubusercontent.com": threading.Semaphore(8),
+        }
         if requests is not None:
             session = requests.Session()
             adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
@@ -98,6 +151,15 @@ class HttpClient:
     def close(self) -> None:
         if self._session is not None:
             self._session.close()
+
+    def _semaphore_for(self, url: str) -> threading.Semaphore:
+        host = (urlparse(url).hostname or "").lower()
+        with self._semaphores_lock:
+            sem = self._host_semaphores.get(host)
+            if sem is None:
+                sem = threading.Semaphore(8)
+                self._host_semaphores[host] = sem
+            return sem
 
     def _headers(self, url: str, accept: str, use_token: bool) -> dict[str, str]:
         headers = {
@@ -116,113 +178,164 @@ class HttpClient:
         *,
         accept: str = "application/vnd.github+json",
         use_token: bool = False,
+        retry_log: Optional[list[str]] = None,
     ) -> tuple[bytes, list[str]]:
         """Fetch bytes with retries; returns (payload, redirect_urls)."""
         headers = self._headers(url, accept, use_token)
+        sem = self._semaphore_for(url)
         last_error: Optional[Exception] = None
 
         for attempt in range(self.max_retries):
             try:
-                if self._session is not None:
-                    resp = self._session.get(
-                        url,
-                        headers=headers,
-                        timeout=self.timeout,
-                        stream=True,
-                    )
-                    status = resp.status_code
-                    if status in (404, 410):
-                        resp.close()
-                        raise ResourceNotFound(url)
-                    if status in TRANSIENT_HTTP_CODES or (
-                        status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0"
-                    ):
-                        retry_after = resp.headers.get("Retry-After")
-                        detail = resp.text[:300]
-                        resp.close()
-                        raise TransientHttpError(
-                            f"HTTP {status} for {url}: {detail}",
-                        ) if attempt == self.max_retries - 1 else self._sleep_before_retry(
-                            attempt, retry_after
+                with sem:
+                    if self._session is not None:
+                        resp = self._session.get(
+                            url,
+                            headers=headers,
+                            timeout=self.timeout,
+                            stream=True,
                         )
-                    if status >= 400:
-                        detail = resp.text[:300]
-                        resp.close()
-                        raise RuntimeError(f"HTTP {status} for {url}: {detail}")
-
-                    chunks: list[bytes] = []
-                    total = 0
-                    for chunk in resp.iter_content(chunk_size=65536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > MAX_METADATA_BYTES:
+                        status = resp.status_code
+                        if status in (404, 410):
                             resp.close()
-                            raise ValueError(f"Metadata exceeds 16 MiB: {url}")
-                        chunks.append(chunk)
-                    redirects = [r.url for r in resp.history] + ([resp.url] if resp.history else [])
-                    resp.close()
-                    return b"".join(chunks), redirects
+                            raise ResourceNotFound(url)
+                        is_ratelimit = status == 403 and resp.headers.get("X-RateLimit-Remaining") == "0"
+                        if status in TRANSIENT_HTTP_CODES or is_ratelimit:
+                            delay = _parse_retry_delay(
+                                attempt,
+                                resp.headers.get("Retry-After"),
+                                resp.headers.get("X-RateLimit-Remaining"),
+                                resp.headers.get("X-RateLimit-Reset"),
+                            )
+                            detail = resp.text[:200]
+                            resp.close()
+                            last_error = TransientHttpError(f"HTTP {status} for {url}: {detail}")
+                            if attempt < self.max_retries - 1:
+                                if retry_log is not None:
+                                    retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} (HTTP {status})")
+                                time.sleep(delay)
+                                continue
+                            raise last_error
+                        if status >= 400:
+                            detail = resp.text[:200]
+                            resp.close()
+                            raise RuntimeError(f"HTTP {status} for {url}: {detail}")
 
-                # Stdlib fallback
-                req = Request(url, headers=headers)
-                with urlopen(req, timeout=self.timeout) as response:
-                    data = response.read(MAX_METADATA_BYTES + 1)
-                    if len(data) > MAX_METADATA_BYTES:
-                        raise ValueError(f"Metadata exceeds 16 MiB: {url}")
-                    final_url = response.geturl()
-                    redirects = [url, final_url] if final_url and final_url != url else []
-                    return data, redirects
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > MAX_METADATA_BYTES:
+                                resp.close()
+                                raise ValueError(f"Metadata exceeds 16 MiB: {url}")
+                            chunks.append(chunk)
+                        redirects = [r.url for r in resp.history] + ([resp.url] if resp.history else [])
+                        resp.close()
+                        return b"".join(chunks), redirects
+
+                    # Stdlib fallback
+                    req = Request(url, headers=headers)
+                    with urlopen(req, timeout=self.timeout) as response:
+                        data = response.read(MAX_METADATA_BYTES + 1)
+                        if len(data) > MAX_METADATA_BYTES:
+                            raise ValueError(f"Metadata exceeds 16 MiB: {url}")
+                        final_url = response.geturl()
+                        redirects = [url, final_url] if final_url and final_url != url else []
+                        return data, redirects
 
             except ResourceNotFound:
                 raise
             except ValueError:
                 raise
+            except TransientHttpError:
+                raise
             except HTTPError as error:
                 if error.code in (404, 410):
                     raise ResourceNotFound(url) from error
-                detail = error.read().decode("utf-8", errors="replace")[:300]
+                detail = error.read().decode("utf-8", errors="replace")[:200]
                 is_transient = error.code in TRANSIENT_HTTP_CODES or (
                     error.code == 403 and error.headers.get("X-RateLimit-Remaining") == "0"
                 )
-                if is_transient and attempt < self.max_retries - 1:
-                    self._sleep_before_retry(attempt, error.headers.get("Retry-After"))
-                    last_error = TransientHttpError(f"HTTP {error.code} for {url}: {detail}")
-                    continue
                 if is_transient:
-                    raise TransientHttpError(f"HTTP {error.code} for {url}: {detail}") from error
+                    last_error = TransientHttpError(f"HTTP {error.code} for {url}: {detail}")
+                    if attempt < self.max_retries - 1:
+                        delay = _parse_retry_delay(
+                            attempt,
+                            error.headers.get("Retry-After"),
+                            error.headers.get("X-RateLimit-Remaining"),
+                            error.headers.get("X-RateLimit-Reset"),
+                        )
+                        if retry_log is not None:
+                            retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} (HTTP {error.code})")
+                        time.sleep(delay)
+                        continue
+                    raise last_error from error
                 raise RuntimeError(f"HTTP {error.code} for {url}: {detail}") from error
             except (URLError, TimeoutError, OSError) as error:
-                last_error = error
+                last_error = TransientHttpError(f"Network error for {url}: {error}")
                 if attempt < self.max_retries - 1:
-                    self._sleep_before_retry(attempt, None)
+                    if retry_log is not None:
+                        retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} ({type(error).__name__})")
+                    time.sleep(_parse_retry_delay(attempt, None, None, None))
                     continue
-                raise TransientHttpError(f"Network error for {url}: {error}") from error
+                raise last_error from error
             except Exception as error:
                 if requests is not None and isinstance(error, requests.RequestException):
-                    last_error = error
+                    last_error = TransientHttpError(f"Network error for {url}: {error}")
                     if attempt < self.max_retries - 1:
-                        self._sleep_before_retry(attempt, None)
+                        if retry_log is not None:
+                            retry_log.append(f"Retry {attempt + 1}/{self.max_retries} for {url} ({type(error).__name__})")
+                        time.sleep(_parse_retry_delay(attempt, None, None, None))
                         continue
-                    raise TransientHttpError(f"Network error for {url}: {error}") from error
+                    raise last_error from error
                 raise
 
         raise TransientHttpError(f"Exhausted retries for {url}: {last_error}")
 
-    @staticmethod
-    def _sleep_before_retry(attempt: int, retry_after: Optional[str]) -> None:
-        delay = (2 ** attempt) + random.uniform(0.1, 0.5)
-        if retry_after and retry_after.isdigit():
-            delay = max(delay, min(float(retry_after), 15.0))
-        time.sleep(delay)
-
-    def get_json(self, url: str, *, use_token: bool = False) -> tuple[Any, list[str]]:
-        raw, redirects = self.get_bytes(url, use_token=use_token)
+    def get_json(
+        self,
+        url: str,
+        *,
+        use_token: bool = False,
+        retry_log: Optional[list[str]] = None,
+    ) -> tuple[Any, list[str]]:
+        raw, redirects = self.get_bytes(url, use_token=use_token, retry_log=retry_log)
         return json.loads(raw.decode("utf-8")), redirects
 
-    def get_text(self, url: str) -> str:
-        raw, _ = self.get_bytes(url, accept="text/plain")
+    def get_text(self, url: str, *, retry_log: Optional[list[str]] = None) -> str:
+        raw, _ = self.get_bytes(url, accept="text/plain", retry_log=retry_log)
         return raw.decode("utf-8")
+
+    def head_status(self, url: str) -> tuple[Optional[int], str]:
+        """Check availability with HEAD (falling back to Range GET on 405)."""
+        sem = self._semaphore_for(url)
+        headers = {"User-Agent": "LeviModHub-link-sweeper"}
+        try:
+            with sem:
+                if self._session is not None:
+                    resp = self._session.head(url, headers=headers, timeout=15, allow_redirects=True)
+                    status = resp.status_code
+                    resp.close()
+                    if status == 405:
+                        resp = self._session.get(
+                            url,
+                            headers={**headers, "Range": "bytes=0-0"},
+                            timeout=15,
+                            allow_redirects=True,
+                            stream=True,
+                        )
+                        status = resp.status_code
+                        resp.close()
+                    return status, ""
+                req = Request(url, headers=headers, method="HEAD")
+                with urlopen(req, timeout=15) as resp:
+                    return resp.status, ""
+        except HTTPError as error:
+            return error.code, str(error.reason)
+        except Exception as error:
+            return None, str(error)
 
 
 @dataclass
@@ -230,20 +343,32 @@ class ModReport:
     mod_id: str
     source: Path
     provider: str = "static"
-    status: str = "ok"  # ok | cached | skipped | removed | warn | error
+    status: str = "ok"  # ok | cached | frozen | skipped | removed | unavailable | warn | error
     releases_count: int = 0
     latest_version: str = ""
     icon_summary: str = "-"
+    notes: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     note: str = ""
 
 
-def require_text(data: dict[str, Any], key: str, source: Any) -> str:
+def _truncate_text(text: str, limit: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    clipped = cleaned[: limit - 1].rsplit(" ", 1)[0]
+    if len(clipped) < limit // 2:
+        clipped = cleaned[: limit - 1]
+    return clipped.rstrip() + "…"
+
+
+def require_text(data: dict[str, Any], key: str, source: Any, *, max_len: Optional[int] = None) -> str:
     value = data.get(key)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{source}: {key} is required")
-    return value.strip()
+    cleaned = value.strip()
+    return _truncate_text(cleaned, max_len) if max_len else cleaned
 
 
 def require_https(value: Any, field_name: str, source: Any) -> str:
@@ -266,7 +391,7 @@ def normalize_tags(value: Any, source: Any) -> list[str]:
         return []
     if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
         raise ValueError(f"{source}: tags must be a list of text values")
-    return [item.strip() for item in value]
+    return [item.strip()[:24] for item in value[:10]]
 
 
 def normalize_minecraft_versions(value: Any, source: Any) -> list[str]:
@@ -287,18 +412,19 @@ def normalize_summary(info: dict[str, Any], source: Any) -> str:
     summary = info.get("summary")
     if summary is None:
         text = " ".join(require_text(info, "description", source).split())
-        return text if len(text) <= 240 else text[:237].rsplit(" ", 1)[0] + "…"
-    if not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 240:
-        raise ValueError(f"{source}: summary must contain 1 to 240 characters")
-    return summary.strip()
+        return _truncate_text(text, 240)
+    if not isinstance(summary, str) or not summary.strip():
+        raise ValueError(f"{source}: summary must not be empty")
+    return _truncate_text(summary, 240)
 
 
 def normalize_changelog(value: Any, source: Any) -> str:
     if value is None:
         return ""
-    if not isinstance(value, str) or len(value) > 16000:
-        raise ValueError(f"{source}: changelog must be text up to 16000 characters")
-    return value.strip()
+    if not isinstance(value, str):
+        raise ValueError(f"{source}: changelog must be text")
+    collapsed = " ".join(value.split())
+    return _truncate_text(collapsed, CHANGELOG_PREVIEW_LIMIT)
 
 
 def normalize_published_at(value: Any, source: Any) -> str:
@@ -315,35 +441,12 @@ def normalize_digest(value: Any) -> Optional[str]:
     return digest.lower() if SHA256_PATTERN.fullmatch(f"sha256:{digest}") else None
 
 
-def normalize_architectures(value: Any, source: Any) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or any(not isinstance(item, str) or item.strip() not in ALLOWED_ABIS for item in value):
-        raise ValueError(f"{source}: architectures must contain valid ABI values ({', '.join(sorted(ALLOWED_ABIS))})")
-    return list(dict.fromkeys(item.strip() for item in value))
-
-
 def normalize_screenshots(value: Any, source: Any) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, list) or len(value) > 20:
         raise ValueError(f"{source}: screenshots must be a list of up to 20 HTTPS URLs")
     return [require_https(item, "screenshots", source) for item in value]
-
-
-def normalize_links(value: Any, source: Any) -> dict[str, str]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"{source}: links must be an object")
-    allowed = ("source_url", "issues_url", "discord_url", "donate_url", "wiki_url")
-    result: dict[str, str] = {}
-    for key, val in value.items():
-        if key not in allowed:
-            raise ValueError(f"{source}: unsupported links key '{key}'")
-        if isinstance(val, str) and val.strip():
-            result[key] = require_https(val.strip(), f"links.{key}", source)
-    return result
 
 
 def normalize_dependencies(value: Any, source: Any) -> list[Any]:
@@ -365,6 +468,19 @@ def normalize_dependencies(value: Any, source: Any) -> list[Any]:
         else:
             raise ValueError(f"{source}: invalid dependency entry {item!r}")
     return result
+
+
+def infer_abi_from_filename(name: str) -> Optional[str]:
+    lower = name.lower()
+    if "arm64-v8a" in lower or "arm64" in lower or "aarch64" in lower:
+        return "arm64-v8a"
+    if "armeabi-v7a" in lower or "armv7" in lower or "arm32" in lower:
+        return "armeabi-v7a"
+    if "x86_64" in lower or "x64" in lower:
+        return "x86_64"
+    if re.search(r"(?:^|[^a-z0-9])x86(?:$|[^a-z0-9_])", lower):
+        return "x86"
+    return None
 
 
 def direct_extension(name: str) -> str:
@@ -413,7 +529,6 @@ def extract_registration_overrides(registration: dict[str, Any]) -> tuple[str, d
         "license",
         "screenshots",
         "links",
-        "architectures",
         "dependencies",
         "min_launcher_version",
     ):
@@ -436,7 +551,6 @@ def merge_info_dicts(base: dict[str, Any], custom: dict[str, Any], mode: str) ->
         result = dict(base)
         result.update({k: v for k, v in custom.items() if v is not None})
         return result
-    # fallback mode: base takes precedence when populated
     result = dict(custom)
     for k, v in base.items():
         if v is not None and v != "":
@@ -450,27 +564,24 @@ def apply_optional_mod_metadata(
     registration: dict[str, Any],
     source: Any,
     releases: list[dict[str, Any]],
+    *,
+    repository: Optional[str] = None,
 ) -> None:
-    """Attach strictly additive v2+ fields when present without changing legacy fields."""
+    """Attach strictly additive v2+ fields without breaking older LeviLauncher builds."""
     if releases:
         target["latest_version"] = releases[0]["version"]
         target["updated_at"] = releases[0]["published_at"]
 
+    if repository and not target.get("readme_url"):
+        target["readme_url"] = f"https://github.com/{repository}#readme"
+
     license_val = info.get("license") or registration.get("license")
     if isinstance(license_val, str) and license_val.strip():
-        target["license"] = license_val.strip()
+        target["license"] = license_val.strip()[:64]
 
     screenshots = normalize_screenshots(info.get("screenshots", registration.get("screenshots")), source)
     if screenshots:
         target["screenshots"] = screenshots
-
-    links = normalize_links(info.get("links", registration.get("links")), source)
-    if links:
-        target["links"] = links
-
-    arches = normalize_architectures(info.get("architectures", registration.get("architectures")), source)
-    if arches:
-        target["architectures"] = arches
 
     deps = normalize_dependencies(info.get("dependencies", registration.get("dependencies")), source)
     if deps:
@@ -478,13 +589,13 @@ def apply_optional_mod_metadata(
 
     min_launcher = info.get("min_launcher_version") or registration.get("min_launcher_version")
     if isinstance(min_launcher, str) and min_launcher.strip():
-        target["min_launcher_version"] = min_launcher.strip()
+        target["min_launcher_version"] = min_launcher.strip()[:64]
 
     if registration.get("deprecated") is True:
         target["deprecated"] = True
         reason = registration.get("deprecation_reason")
         if isinstance(reason, str) and reason.strip():
-            target["deprecation_reason"] = reason.strip()
+            target["deprecation_reason"] = _truncate_text(reason, 200)
         replaced_by = registration.get("replaced_by")
         if isinstance(replaced_by, str) and replaced_by.strip():
             target["replaced_by"] = replaced_by.strip()
@@ -505,12 +616,9 @@ def normalize_asset_rules(
 
     m_rules = _clean(manifest_rules)
     r_rules = _clean(reg_rules)
-    if override_mode == "override":
-        combined = {**m_rules, **r_rules}
-    else:
-        combined = {**r_rules, **m_rules}
+    combined = {**m_rules, **r_rules} if override_mode == "override" else {**r_rules, **m_rules}
 
-    include = combined.get("include", ["*.levipack", "*.so", "*.zip"])
+    include = combined.get("include", ["*.levipack", "*.so", "*.zip", "*.mcmod"])
     exclude = combined.get("exclude", [])
     labels = combined.get("labels", {})
     abis = combined.get("abis", {})
@@ -541,10 +649,35 @@ def matches_any(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(lower_name, pattern.lower()) for pattern in patterns)
 
 
-def load_static_mod(data: dict[str, Any], source: Path, hub_raw_base: str) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key in ("id", "name", "author", "description"):
-        result[key] = require_text(data, key, source)
+def _previous_sha256_by_url(previous_mod: Optional[dict[str, Any]]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    if not isinstance(previous_mod, dict):
+        return mapping
+    for rel in previous_mod.get("releases", []) or []:
+        if not isinstance(rel, dict):
+            continue
+        for asset in rel.get("assets", []) or []:
+            if (
+                isinstance(asset, dict)
+                and isinstance(asset.get("download_url"), str)
+                and isinstance(asset.get("sha256"), str)
+            ):
+                mapping[asset["download_url"]] = asset["sha256"]
+    return mapping
+
+
+def load_static_mod(
+    data: dict[str, Any],
+    source: Path,
+    hub_raw_base: str,
+    previous_mod: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "id": require_text(data, "id", source),
+        "name": require_text(data, "name", source, max_len=80),
+        "author": require_text(data, "author", source, max_len=120),
+        "description": require_text(data, "description", source, max_len=DESCRIPTION_LIMIT),
+    }
     result["summary"] = normalize_summary(data, source)
 
     icon_url = data.get("icon_url")
@@ -564,12 +697,13 @@ def load_static_mod(data: dict[str, Any], source: Path, hub_raw_base: str) -> di
     if not isinstance(releases, list) or not releases:
         raise ValueError(f"{source}: add at least one release")
 
+    prev_sha_map = _previous_sha256_by_url(previous_mod)
     normalized_releases: list[dict[str, Any]] = []
     for release in releases:
         if not isinstance(release, dict):
             raise ValueError(f"{source}: releases must contain objects")
 
-        version = require_text(release, "version", source)
+        version = require_text(release, "version", source, max_len=64)
         minecraft_versions = normalize_minecraft_versions(release.get("minecraft_versions"), source)
         download_type = require_text(release, "download_type", source).lower()
         if download_type not in ALLOWED_DOWNLOAD_TYPES:
@@ -586,28 +720,32 @@ def load_static_mod(data: dict[str, Any], source: Path, hub_raw_base: str) -> di
             "changelog": normalize_changelog(release.get("changelog"), source),
         }
         if isinstance(release.get("source_url"), str) and release["source_url"].strip():
-            normalized["source_url"] = require_https(release["source_url"].strip(), "source_url", source)
+            src_url = require_https(release["source_url"].strip(), "source_url", source)
+            normalized["source_url"] = src_url
+            normalized["changelog_url"] = src_url
         if isinstance(release.get("prerelease"), bool):
             normalized["prerelease"] = release["prerelease"]
-        rel_arches = normalize_architectures(release.get("architectures"), source)
-        if rel_arches:
-            normalized["architectures"] = rel_arches
         if isinstance(release.get("min_launcher_version"), str) and release["min_launcher_version"].strip():
-            normalized["min_launcher_version"] = release["min_launcher_version"].strip()
+            normalized["min_launcher_version"] = release["min_launcher_version"].strip()[:64]
 
         if download_type == "direct":
             name = direct_asset_name(download_url)
             if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
-                raise ValueError(f"{source}: direct downloads must end in .levipack, .zip, or .so")
+                raise ValueError(f"{source}: direct downloads must end in .levipack, .zip, .so, or .mcmod")
             asset: dict[str, Any] = {"name": name, "download_url": download_url}
             if isinstance(release.get("label"), str) and release["label"].strip():
                 asset["label"] = release["label"].strip()
-            if isinstance(release.get("abi"), str) and release["abi"].strip() in ALLOWED_ABIS:
-                asset["abi"] = release["abi"].strip()
+            abi = release.get("abi")
+            if isinstance(abi, str) and abi.strip() in ALLOWED_ABIS:
+                asset["abi"] = abi.strip()
+            else:
+                inferred = infer_abi_from_filename(name)
+                if inferred:
+                    asset["abi"] = inferred
             size = release.get("size")
             if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
                 asset["size"] = size
-            digest = normalize_digest(release.get("sha256"))
+            digest = normalize_digest(release.get("sha256")) or prev_sha_map.get(download_url)
             if digest:
                 asset["sha256"] = digest
             normalized["assets"] = [asset]
@@ -629,6 +767,7 @@ def collect_release_assets(
     registration: dict[str, Any],
     override_mode: str,
     source: Any,
+    prev_sha_map: Optional[dict[str, str]] = None,
 ) -> list[dict[str, Any]]:
     include, exclude, labels, abis = normalize_asset_rules(
         manifest.get("release_assets"),
@@ -667,10 +806,14 @@ def collect_release_assets(
             entry["label"] = labels[name]
         if name in abis:
             entry["abi"] = abis[name]
+        else:
+            inferred = infer_abi_from_filename(name)
+            if inferred:
+                entry["abi"] = inferred
         size = asset.get("size")
         if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
             entry["size"] = size
-        digest = normalize_digest(asset.get("digest"))
+        digest = normalize_digest(asset.get("digest")) or (prev_sha_map or {}).get(url)
         if digest:
             entry["sha256"] = digest
         result.append(entry)
@@ -682,13 +825,12 @@ def _has_candidate_direct_asset(release: dict[str, Any]) -> bool:
     assets = release.get("assets")
     if not isinstance(assets, list):
         return False
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
-        name = asset.get("name")
-        if isinstance(name, str) and direct_extension(name.strip()) in ALLOWED_DIRECT_EXTENSIONS:
-            return True
-    return False
+    return any(
+        isinstance(asset, dict)
+        and isinstance(asset.get("name"), str)
+        and direct_extension(asset["name"].strip()) in ALLOWED_DIRECT_EXTENSIONS
+        for asset in assets
+    )
 
 
 def build_mod_info_from_sources(
@@ -715,29 +857,26 @@ def build_mod_info_from_sources(
 
     merged_info = merge_info_dicts(manifest_info or {}, custom_info, override_mode)
 
-    name = require_text(merged_info, "name", source)
-    author = require_text(merged_info, "author", source)
-    description = require_text(merged_info, "description", source)
-
     result: dict[str, Any] = {
         "id": registration["id"],
-        "name": name,
-        "author": author,
-        "description": description,
+        "name": require_text(merged_info, "name", source, max_len=80),
+        "author": require_text(merged_info, "author", source, max_len=120),
+        "description": require_text(merged_info, "description", source, max_len=DESCRIPTION_LIMIT),
         "summary": normalize_summary(merged_info, source),
         "tags": normalize_tags(merged_info.get("tags", []), source),
     }
 
     default_homepage = f"https://github.com/{repository}" if repository else ""
     homepage_url = merged_info.get("homepage_url", default_homepage)
+    if not homepage_url:
+        links = merged_info.get("links")
+        if isinstance(links, dict) and isinstance(links.get("source_url"), str) and links["source_url"].strip():
+            homepage_url = links["source_url"].strip()
     if homepage_url:
         result["homepage_url"] = require_https(homepage_url, "homepage_url", source)
-    elif is_url_provider:
-        result["homepage_url"] = ""
-    elif repository:
+    elif is_url_provider or repository:
         result["homepage_url"] = ""
 
-    # Icon resolution respects override_mode + local icon.* fallback
     local_icon = find_local_icon(reg_path.parent)
     reg_icon_url = custom_info.get("icon_url")
     manifest_icon_url = (manifest_info or {}).get("icon_url")
@@ -754,11 +893,7 @@ def build_mod_info_from_sources(
         if repository and ref:
             resolved_icon = raw_url(repository, ref, manifest_icon_path.strip())
         elif metadata_url:
-            resolved_icon = require_https(
-                urljoin(metadata_url, manifest_icon_path.strip()),
-                "icon",
-                source,
-            )
+            resolved_icon = require_https(urljoin(metadata_url, manifest_icon_path.strip()), "icon", source)
     elif isinstance(reg_icon_url, str) and reg_icon_url.strip():
         resolved_icon = require_https(reg_icon_url.strip(), "icon_url", source)
     elif local_icon is not None:
@@ -767,11 +902,9 @@ def build_mod_info_from_sources(
     if resolved_icon:
         result["icon_url"] = resolved_icon
 
-    # Carry manifest-level optional metadata for apply_optional_mod_metadata
     merged_extra = dict(merged_info)
-    for k in ("architectures", "dependencies", "min_launcher_version"):
-        if k not in merged_extra and k in manifest:
-            merged_extra[k] = manifest[k]
+    if "min_launcher_version" not in merged_extra and "min_launcher_version" in manifest:
+        merged_extra["min_launcher_version"] = manifest["min_launcher_version"]
     result["_extra_info"] = merged_extra
     return result
 
@@ -805,8 +938,9 @@ def _load_remote_manifest(
     source_label: str,
     *,
     strict: bool,
+    retry_log: Optional[list[str]] = None,
 ) -> dict[str, Any]:
-    data = json.loads(http.get_text(url))
+    data = json.loads(http.get_text(url, retry_log=retry_log))
     if not isinstance(data, dict):
         raise ValueError(f"{source_label}: manifest must be a JSON object")
     if data.get("schema_version") != 1:
@@ -828,10 +962,6 @@ def _build_cached_release_index(previous_mod: Optional[dict[str, Any]]) -> dict[
     return index
 
 
-def _assets_signature(assets: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
-    return tuple((a["name"], a["download_url"]) for a in assets)
-
-
 def load_github_mod(
     registration: dict[str, Any],
     source: Path,
@@ -842,7 +972,9 @@ def load_github_mod(
     strict: bool,
     reuse_immutable: bool,
     warnings_out: list[str],
+    notes_out: list[str],
 ) -> tuple[dict[str, Any], bool]:
+    deadline = time.monotonic() + PER_MOD_DEADLINE_SECONDS
     repository = require_text(registration, "repository", source)
     if not REPO_PATTERN.fullmatch(repository):
         raise ValueError(f"{source}: repository must be owner/name")
@@ -880,11 +1012,10 @@ def load_github_mod(
 
     releases_url = f"{GITHUB_API}/repos/{repository}/releases?per_page={max_releases}"
     try:
-        releases, redirects = http.get_json(releases_url, use_token=True)
+        releases, redirects = http.get_json(releases_url, use_token=True, retry_log=notes_out)
     except ResourceNotFound as err:
-        # Verify whether the repository itself is missing/private
         try:
-            repo_meta, _ = http.get_json(f"{GITHUB_API}/repos/{repository}", use_token=True)
+            repo_meta, _ = http.get_json(f"{GITHUB_API}/repos/{repository}", use_token=True, retry_log=notes_out)
             if isinstance(repo_meta, dict) and repo_meta.get("archived"):
                 raise ValueError(f"Repository {repository} is archived") from err
             raise ValueError(f"GitHub releases endpoint returned 404 for {repository}") from err
@@ -894,7 +1025,7 @@ def load_github_mod(
     effective_repository = repository
     if redirects:
         try:
-            repo_meta, _ = http.get_json(f"{GITHUB_API}/repos/{repository}", use_token=True)
+            repo_meta, _ = http.get_json(f"{GITHUB_API}/repos/{repository}", use_token=True, retry_log=notes_out)
             moved_repo = repo_meta.get("full_name") if isinstance(repo_meta, dict) else None
             if isinstance(moved_repo, str) and moved_repo.lower() != repository.lower():
                 msg = f"Repository {repository} moved to {moved_repo}; update repository in mod.json"
@@ -904,15 +1035,16 @@ def load_github_mod(
                 effective_repository = moved_repo
         except RepositoryMovedError:
             raise
+        except TransientHttpError:
+            raise
         except Exception:
             pass
 
     if not isinstance(releases, list):
         raise ValueError(f"{source}: GitHub releases response was invalid")
     if not releases:
-        raise ValueError(f"{source}: repository {repository} has no published releases")
+        raise ValueError(f"{source}: repository {effective_repository} has no published releases")
 
-    # Pre-filter candidates cleanly before fetching any levimod.json
     candidates: list[tuple[dict[str, Any], str, str]] = []
     for release in releases:
         if not isinstance(release, dict) or release.get("draft") is True:
@@ -944,26 +1076,28 @@ def load_github_mod(
             m_url = raw_url(effective_repository, ref, metadata_path)
             m_src = f"{effective_repository}@{ref}/{metadata_path}"
             try:
-                shared_manifest = _load_remote_manifest(http, m_url, m_src, strict=strict)
+                shared_manifest = _load_remote_manifest(http, m_url, m_src, strict=strict, retry_log=notes_out)
                 shared_ref = ref
                 shared_source = m_src
                 break
             except ResourceNotFound:
                 continue
         if shared_manifest is None:
-            raise ValueError(
-                f"{source}: could not find {metadata_path} in fallback_refs {fallback_refs}"
-            )
+            raise ValueError(f"{source}: could not find {metadata_path} in fallback_refs {fallback_refs}")
     elif manifest_mode == "mod_json_only":
         shared_manifest = {}
 
     cached_index = _build_cached_release_index(previous_mod) if reuse_immutable else {}
+    prev_sha_map = _previous_sha256_by_url(previous_mod)
     catalog_releases: list[dict[str, Any]] = []
     catalog_mod: Optional[dict[str, Any]] = None
     used_cache = False
 
     def _process_candidate(idx: int, release: dict[str, Any], tag: str, expected_version: str):
         nonlocal used_cache
+        if time.monotonic() > deadline:
+            raise TransientHttpError(f"{effective_repository}: per-mod deadline ({PER_MOD_DEADLINE_SECONDS}s) exceeded")
+
         published_at = (release.get("published_at") or release.get("created_at")).strip()
 
         if manifest_mode in ("branch_only", "mod_json_only"):
@@ -972,11 +1106,10 @@ def load_github_mod(
             manifest_source = shared_source
             manifest_version = expected_version
         else:
-            # Reuse cached immutable older tag releases when assets match
             cached_rel = cached_index.get((expected_version, published_at))
             if idx > 0 and cached_rel is not None:
                 preliminary_assets = collect_release_assets(
-                    effective_repository, release, {}, registration, override_mode, source
+                    effective_repository, release, {}, registration, override_mode, source, prev_sha_map
                 )
                 cached_assets = cached_rel.get("assets") or []
                 if (
@@ -985,14 +1118,18 @@ def load_github_mod(
                     == [(a["name"], a["download_url"]) for a in preliminary_assets]
                 ):
                     used_cache = True
-                    return cached_rel, None, tag
+                    reused = dict(cached_rel)
+                    reused["changelog"] = normalize_changelog(reused.get("changelog"), source)
+                    if reused.get("source_url") and not reused.get("changelog_url"):
+                        reused["changelog_url"] = reused["source_url"]
+                    return reused, None, tag
 
             manifest_ref = tag
             manifest = None
             manifest_source = f"{effective_repository}@{tag}/{metadata_path}"
             try:
                 manifest = _load_remote_manifest(
-                    http, raw_url(effective_repository, tag, metadata_path), manifest_source, strict=strict
+                    http, raw_url(effective_repository, tag, metadata_path), manifest_source, strict=strict, retry_log=notes_out
                 )
             except ResourceNotFound:
                 if idx == 0 and fallback_refs:
@@ -1000,7 +1137,7 @@ def load_github_mod(
                         fb_src = f"{effective_repository}@{ref}/{metadata_path}"
                         try:
                             manifest = _load_remote_manifest(
-                                http, raw_url(effective_repository, ref, metadata_path), fb_src, strict=strict
+                                http, raw_url(effective_repository, ref, metadata_path), fb_src, strict=strict, retry_log=notes_out
                             )
                             manifest_ref = ref
                             manifest_source = fb_src
@@ -1011,7 +1148,7 @@ def load_github_mod(
                     warnings_out.append(f"{effective_repository} {tag} has no {metadata_path}; skipping release")
                     return None, None, manifest_ref
 
-            manifest_version = require_text(manifest, "version", manifest_source)
+            manifest_version = require_text(manifest, "version", manifest_source, max_len=64)
             if manifest_version != expected_version:
                 warnings_out.append(
                     f"{manifest_source}: version {manifest_version} does not match tag {tag}; skipping release"
@@ -1026,7 +1163,7 @@ def load_github_mod(
         minecraft_versions = normalize_minecraft_versions(mc_raw, manifest_source)
 
         assets = collect_release_assets(
-            effective_repository, release, manifest, registration, override_mode, manifest_source
+            effective_repository, release, manifest, registration, override_mode, manifest_source, prev_sha_map
         )
         if not assets:
             warnings_out.append(f"{effective_repository} {tag} has no supported release assets; skipping release")
@@ -1037,6 +1174,11 @@ def load_github_mod(
         else:
             raw_changelog = manifest.get("changelog", release.get("body", ""))
 
+        release_url = require_https(
+            release.get("html_url", f"https://github.com/{effective_repository}/releases"),
+            "source_url",
+            manifest_source,
+        )
         entry: dict[str, Any] = {
             "version": manifest_version,
             "minecraft_versions": minecraft_versions,
@@ -1044,23 +1186,16 @@ def load_github_mod(
             "assets": assets,
             "published_at": published_at,
             "changelog": normalize_changelog(raw_changelog, manifest_source),
-            "source_url": require_https(
-                release.get("html_url", f"https://github.com/{effective_repository}/releases"),
-                "source_url",
-                manifest_source,
-            ),
+            "changelog_url": release_url,
+            "source_url": release_url,
         }
         if isinstance(release.get("prerelease"), bool):
             entry["prerelease"] = release["prerelease"]
-        rel_arches = normalize_architectures(manifest.get("architectures"), manifest_source)
-        if rel_arches:
-            entry["architectures"] = rel_arches
         if isinstance(manifest.get("min_launcher_version"), str) and manifest["min_launcher_version"].strip():
-            entry["min_launcher_version"] = manifest["min_launcher_version"].strip()
+            entry["min_launcher_version"] = manifest["min_launcher_version"].strip()[:64]
 
         return entry, (manifest, manifest_source, manifest_ref), manifest_ref
 
-    # Fetch tag manifests concurrently inside the mod when in tag_then_fallback mode
     if manifest_mode == "tag_then_fallback" and len(candidates) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
             futures = [
@@ -1093,15 +1228,23 @@ def load_github_mod(
     catalog_releases.sort(key=lambda rel: rel["published_at"], reverse=True)
     extra = catalog_mod.pop("_extra_info", {})
     catalog_mod["releases"] = catalog_releases
-    apply_optional_mod_metadata(catalog_mod, extra, registration, source, catalog_releases)
+    apply_optional_mod_metadata(
+        catalog_mod,
+        extra,
+        registration,
+        source,
+        catalog_releases,
+        repository=effective_repository,
+    )
     return catalog_mod, used_cache and len(catalog_releases) > 1
 
 
 def _release_from_url_manifest(
     manifest: dict[str, Any],
     metadata_url: str,
+    prev_sha_map: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
-    version = require_text(manifest, "version", metadata_url)
+    version = require_text(manifest, "version", metadata_url, max_len=64)
     minecraft_versions = normalize_minecraft_versions(manifest.get("minecraft_versions"), metadata_url)
     published_at = normalize_published_at(manifest.get("published_at"), metadata_url)
 
@@ -1124,35 +1267,40 @@ def _release_from_url_manifest(
     }
 
     if isinstance(manifest.get("source_url"), str) and manifest["source_url"].strip():
-        rel["source_url"] = require_https(manifest["source_url"].strip(), "source_url", metadata_url)
+        src_url = require_https(manifest["source_url"].strip(), "source_url", metadata_url)
+        rel["source_url"] = src_url
+        rel["changelog_url"] = src_url
     discord_source = manifest.get("discord_source")
     if isinstance(discord_source, dict):
         keys = ("guild_id", "thread_id", "message_id")
         if all(str(discord_source.get(key, "")).isdecimal() for key in keys):
-            rel["source_url"] = "https://discord.com/channels/" + "/".join(str(discord_source[key]) for key in keys)
+            d_url = "https://discord.com/channels/" + "/".join(str(discord_source[key]) for key in keys)
+            rel["source_url"] = d_url
+            rel["changelog_url"] = d_url
 
     if isinstance(manifest.get("prerelease"), bool):
         rel["prerelease"] = manifest["prerelease"]
-    arches = normalize_architectures(manifest.get("architectures"), metadata_url)
-    if arches:
-        rel["architectures"] = arches
     if isinstance(manifest.get("min_launcher_version"), str) and manifest["min_launcher_version"].strip():
-        rel["min_launcher_version"] = manifest["min_launcher_version"].strip()
+        rel["min_launcher_version"] = manifest["min_launcher_version"].strip()[:64]
 
     if download_type == "direct":
         name = download.get("name")
         name = name.strip() if isinstance(name, str) and name.strip() else direct_asset_name(download_url)
         if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
-            raise ValueError(f"{metadata_url}: direct download name must end in .levipack, .zip, or .so")
+            raise ValueError(f"{metadata_url}: direct download name must end in .levipack, .zip, .so, or .mcmod")
         asset: dict[str, Any] = {"name": name, "download_url": download_url}
         if isinstance(download.get("label"), str) and download["label"].strip():
             asset["label"] = download["label"].strip()
         if isinstance(download.get("abi"), str) and download["abi"].strip() in ALLOWED_ABIS:
             asset["abi"] = download["abi"].strip()
+        else:
+            inferred = infer_abi_from_filename(name)
+            if inferred:
+                asset["abi"] = inferred
         size = download.get("size")
         if not isinstance(size, bool) and isinstance(size, int) and size >= 0:
             asset["size"] = size
-        digest = normalize_digest(download.get("sha256"))
+        digest = normalize_digest(download.get("sha256")) or (prev_sha_map or {}).get(download_url)
         if digest:
             asset["sha256"] = digest
         rel["assets"] = [asset]
@@ -1171,6 +1319,7 @@ def load_url_mod(
     hub_raw_base: str,
     strict: bool,
     warnings_out: list[str],
+    notes_out: list[str],
 ) -> dict[str, Any]:
     metadata_url = require_https(require_text(registration, "metadata_url", source), "metadata_url", source)
     max_releases = registration.get("max_releases", 20)
@@ -1182,7 +1331,7 @@ def load_url_mod(
         raise ValueError(f"{source}: metadata_urls must be a list of up to 100 HTTPS URLs")
     history = list(dict.fromkeys(require_https(u, "metadata_urls", source) for u in history))
 
-    manifest = _load_remote_manifest(http, metadata_url, metadata_url, strict=strict)
+    manifest = _load_remote_manifest(http, metadata_url, metadata_url, strict=strict, retry_log=notes_out)
     catalog_mod = build_mod_info_from_sources(
         registration,
         manifest,
@@ -1193,27 +1342,27 @@ def load_url_mod(
         is_url_provider=True,
     )
 
+    prev_sha_map = _previous_sha256_by_url(previous_mod)
     releases: list[dict[str, Any]] = []
     seen_versions: set[str] = set()
 
     inline_releases = manifest.get("releases")
     if isinstance(inline_releases, list) and inline_releases:
         for item in inline_releases:
-            rel = _release_from_url_manifest(item, metadata_url)
+            rel = _release_from_url_manifest(item, metadata_url, prev_sha_map)
             if rel["version"] not in seen_versions:
                 releases.append(rel)
                 seen_versions.add(rel["version"])
     else:
-        current_rel = _release_from_url_manifest(manifest, metadata_url)
+        current_rel = _release_from_url_manifest(manifest, metadata_url, prev_sha_map)
         releases.append(current_rel)
         seen_versions.add(current_rel["version"])
 
-    # Fetch historical immutable snapshots concurrently
     hist_urls = [u for u in history if u != metadata_url][: max(0, max_releases - len(releases))]
     if hist_urls:
         def _fetch_hist(u: str):
-            m = _load_remote_manifest(http, u, u, strict=strict)
-            return u, _release_from_url_manifest(m, u)
+            m = _load_remote_manifest(http, u, u, strict=strict, retry_log=notes_out)
+            return u, _release_from_url_manifest(m, u, prev_sha_map)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(hist_urls))) as pool:
             futs = {pool.submit(_fetch_hist, u): u for u in hist_urls}
@@ -1230,8 +1379,12 @@ def load_url_mod(
     if isinstance(previous_mod, dict):
         for rel in previous_mod.get("releases", []) or []:
             if isinstance(rel, dict) and rel.get("version") not in seen_versions:
-                releases.append(rel)
-                seen_versions.add(rel.get("version"))
+                copied = dict(rel)
+                copied["changelog"] = normalize_changelog(copied.get("changelog"), source)
+                if copied.get("source_url") and not copied.get("changelog_url"):
+                    copied["changelog_url"] = copied["source_url"]
+                releases.append(copied)
+                seen_versions.add(copied.get("version"))
 
     releases.sort(key=lambda rel: str(rel.get("published_at", "")), reverse=True)
     trimmed = releases[:max_releases]
@@ -1255,42 +1408,77 @@ def _apply_legacy_names(mod: dict[str, Any], previous_mods: dict[str, dict[str, 
     return mod
 
 
-def _validate_mod_icon(
+def _process_mod_icon(
     mod: dict[str, Any],
     source: Path,
     report: ModReport,
     *,
+    validate_icons: bool,
+    normalize_icons: bool,
+    output_dir: Optional[Path],
+    hub_pages_base: str,
+    run_clamav: bool,
     require_clamav: bool,
-    require_all_decoders: bool,
-) -> None:
+    require_pillow: bool,
+) -> Optional[tuple[str, str]]:
+    """Validate and optionally normalize icon; returns (sha256, dhash) when normalized."""
     local_icon = find_local_icon(source.parent)
+    has_remote = isinstance(mod.get("icon_url"), str) and bool(mod["icon_url"])
+    if local_icon is None and not has_remote:
+        report.icon_summary = "none"
+        return None
+
+    if not validate_icons and not normalize_icons:
+        return None
+
     icon_res: Optional[IconValidationResult] = None
     if local_icon is not None:
         icon_res = validate_icon_file(
             local_icon,
-            run_clamav=True,
+            run_clamav=run_clamav,
             require_clamav=require_clamav,
-            require_all_decoders=require_all_decoders,
+            require_pillow=require_pillow,
         )
-    elif isinstance(mod.get("icon_url"), str) and mod["icon_url"]:
+    elif has_remote:
         icon_res = validate_icon_url(
             mod["icon_url"],
-            run_clamav=True,
+            run_clamav=run_clamav,
             require_clamav=require_clamav,
-            require_all_decoders=require_all_decoders,
+            require_pillow=require_pillow,
         )
 
     if icon_res is None:
-        report.icon_summary = "none"
-        return
+        return None
 
     dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else "?"
     fmt = icon_res.detected_format or "?"
-    report.icon_summary = f"{fmt} {dims} ({icon_res.clamav_status})"
+    report.icon_summary = f"{fmt} {dims}"
+    report.notes.extend(icon_res.notes)
     report.warnings.extend(icon_res.warnings)
-    report.errors.extend(icon_res.errors)
+
     if not icon_res.ok:
-        report.status = "error"
+        if validate_icons:
+            report.errors.extend(icon_res.errors)
+            report.status = "error"
+        else:
+            report.notes.extend(icon_res.errors)
+        return None
+
+    if normalize_icons and output_dir is not None and icon_res.raw_bytes is not None:
+        try:
+            norm = normalize_icon_bytes(icon_res.raw_bytes)
+            icons_dir = output_dir / "icons"
+            icons_dir.mkdir(parents=True, exist_ok=True)
+            icon_filename = f"{mod['id']}.{norm.ext}"
+            (icons_dir / icon_filename).write_bytes(norm.data)
+            mod["icon_url"] = f"{hub_pages_base}/icons/{icon_filename}"
+            mod["icon_sha256"] = norm.sha256
+            report.icon_summary = f"{norm.fmt} {norm.width}x{norm.height} (normalized)"
+            return norm.sha256, norm.dhash
+        except Exception as error:
+            report.notes.append(f"Icon normalization skipped: {error}")
+
+    return None
 
 
 def load_previous_catalog(http: HttpClient, fallback_url: str) -> tuple[dict[str, dict[str, Any]], Optional[dict[str, Any]]]:
@@ -1309,6 +1497,116 @@ def load_previous_catalog(http: HttpClient, fallback_url: str) -> tuple[dict[str
         if isinstance(mod, dict) and isinstance(mod.get("id"), str)
     }
     return mods_map, data
+
+
+def load_verified_cache(http: HttpClient, verified_url: str) -> dict[str, str]:
+    if not verified_url:
+        return {}
+    try:
+        data, _ = http.get_json(verified_url)
+        if isinstance(data, dict) and isinstance(data.get("urls"), dict):
+            return {
+                k: v for k, v in data["urls"].items() if isinstance(k, str) and isinstance(v, str)
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def sweep_dead_links(
+    mods: list[dict[str, Any]],
+    reports_by_id: dict[str, ModReport],
+    http: HttpClient,
+    verified_urls: dict[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Verify newest release URLs + slice of oldest URLs; drop 404/410 links from catalog only."""
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    updated_verified = dict(verified_urls)
+
+    # Collect URLs to check: all newest release URLs + up to SWEEP_OLD_SLICE_LIMIT oldest-verified URLs
+    newest_urls: set[str] = set()
+    older_candidates: list[tuple[str, str]] = []
+
+    for mod in mods:
+        releases = mod.get("releases") or []
+        for idx, rel in enumerate(releases):
+            rel_urls: list[str] = []
+            if rel.get("download_type") == "direct":
+                for asset in rel.get("assets") or []:
+                    if isinstance(asset.get("download_url"), str):
+                        rel_urls.append(asset["download_url"])
+            elif isinstance(rel.get("download_url"), str):
+                rel_urls.append(rel["download_url"])
+
+            for u in rel_urls:
+                if idx == 0:
+                    newest_urls.add(u)
+                else:
+                    older_candidates.append((updated_verified.get(u, ""), u))
+
+    older_candidates.sort(key=lambda item: item[0])
+    to_check = set(newest_urls)
+    for _, u in older_candidates[:SWEEP_OLD_SLICE_LIMIT]:
+        to_check.add(u)
+
+    results: dict[str, tuple[Optional[int], str]] = {}
+    if to_check:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            futs = {pool.submit(http.head_status, u): u for u in to_check}
+            for fut in concurrent.futures.as_completed(futs):
+                u = futs[fut]
+                try:
+                    results[u] = fut.result()
+                except Exception as error:
+                    results[u] = (None, str(error))
+
+    dead_urls: set[str] = set()
+    for u, (status, _) in results.items():
+        if status in (404, 410):
+            dead_urls.add(u)
+            updated_verified.pop(u, None)
+        elif status is not None and 200 <= status < 400:
+            updated_verified[u] = now_iso
+
+    surviving_mods: list[dict[str, Any]] = []
+    for mod in mods:
+        rep = reports_by_id.get(mod["id"])
+        kept_releases: list[dict[str, Any]] = []
+        dropped_count = 0
+
+        for rel in mod.get("releases") or []:
+            if rel.get("download_type") == "direct":
+                kept_assets = [
+                    a for a in (rel.get("assets") or []) if a.get("download_url") not in dead_urls
+                ]
+                if kept_assets:
+                    new_rel = dict(rel)
+                    new_rel["assets"] = kept_assets
+                    kept_releases.append(new_rel)
+                else:
+                    dropped_count += 1
+            else:
+                if rel.get("download_url") in dead_urls:
+                    dropped_count += 1
+                else:
+                    kept_releases.append(rel)
+
+        if dropped_count and rep:
+            rep.notes.append(f"Pruned {dropped_count} release(s) with 404/410 links")
+
+        if kept_releases:
+            new_mod = dict(mod)
+            new_mod["releases"] = kept_releases
+            new_mod["latest_version"] = kept_releases[0]["version"]
+            new_mod["updated_at"] = kept_releases[0]["published_at"]
+            surviving_mods.append(new_mod)
+        else:
+            if rep:
+                rep.status = "unavailable"
+                rep.releases_count = 0
+                rep.warnings.append("All releases returned 404/410; omitted from catalog")
+
+    return surviving_mods, updated_verified
 
 
 def detect_changed_mods(base_ref: str) -> tuple[bool, set[str], set[str]]:
@@ -1332,8 +1630,7 @@ def detect_changed_mods(base_ref: str) -> tuple[bool, set[str], set[str]]:
         if len(parts) < 2:
             continue
         status = parts[0]
-        paths = parts[1:]
-        for rel_path in paths:
+        for rel_path in parts[1:]:
             norm = rel_path.replace("\\", "/")
             if (
                 norm.startswith("scripts/")
@@ -1359,12 +1656,16 @@ def process_single_mod(
     http: HttpClient,
     *,
     hub_raw_base: str,
+    hub_pages_base: str,
     strict: bool,
     reuse_immutable: bool,
     validate_icons: bool,
+    normalize_icons: bool,
+    output_dir: Optional[Path],
+    run_clamav: bool,
     require_clamav: bool,
-    require_all_decoders: bool,
-) -> tuple[Optional[dict[str, Any]], ModReport]:
+    require_pillow: bool,
+) -> tuple[Optional[dict[str, Any]], ModReport, Optional[tuple[str, str]]]:
     mod_id = source.parent.name
     report = ModReport(mod_id=mod_id, source=source)
 
@@ -1373,13 +1674,13 @@ def process_single_mod(
     if schema_errors:
         report.status = "error"
         report.errors.extend(schema_errors)
-        return None, report
+        return None, report, None
 
     data = json.loads(source.read_text(encoding="utf-8"))
     if data.get("enabled", True) is False:
         report.status = "skipped"
         report.note = "disabled"
-        return None, report
+        return None, report, None
 
     provider = str(data.get("provider", "static")).strip().lower()
     report.provider = provider
@@ -1387,7 +1688,7 @@ def process_single_mod(
 
     try:
         if provider == "static":
-            mod = load_static_mod(data, source, hub_raw_base)
+            mod = load_static_mod(data, source, hub_raw_base, previous)
             report.status = "ok"
         elif provider == "github":
             mod, used_cache = load_github_mod(
@@ -1399,6 +1700,7 @@ def process_single_mod(
                 strict=strict,
                 reuse_immutable=reuse_immutable,
                 warnings_out=report.warnings,
+                notes_out=report.notes,
             )
             report.status = "cached" if used_cache else "ok"
         elif provider == "url":
@@ -1410,39 +1712,78 @@ def process_single_mod(
                 hub_raw_base=hub_raw_base,
                 strict=strict,
                 warnings_out=report.warnings,
+                notes_out=report.notes,
             )
             report.status = "ok"
         else:
             raise ValueError(f"{source}: provider must be static, github, or url")
-    except Exception as error:
+    except TransientHttpError as error:
         if previous is not None and not strict:
-            report.status = "warn"
-            report.warnings.append(f"{error}; kept previous published entry")
             mod = dict(previous)
+            pinned_ver = (mod.get("releases") or [{}])[0].get("version", "?")
+            report.status = "frozen"
+            report.warnings.append(f"{error}; frozen at v{pinned_ver}")
         else:
             report.status = "error"
             report.errors.append(str(error))
-            return None, report
+            return None, report, None
+    except Exception as error:
+        report.status = "error"
+        report.errors.append(str(error))
+        return None, report, None
 
     mod = _apply_legacy_names(mod, previous_mods)
     report.releases_count = len(mod.get("releases", []))
     if mod.get("releases"):
         report.latest_version = str(mod["releases"][0].get("version", ""))
 
-    if validate_icons:
-        _validate_mod_icon(
-            mod,
-            source,
-            report,
-            require_clamav=require_clamav,
-            require_all_decoders=require_all_decoders,
-        )
-        if report.errors:
-            return None, report
+    icon_hashes = _process_mod_icon(
+        mod,
+        source,
+        report,
+        validate_icons=validate_icons,
+        normalize_icons=normalize_icons,
+        output_dir=output_dir,
+        hub_pages_base=hub_pages_base,
+        run_clamav=run_clamav,
+        require_clamav=require_clamav,
+        require_pillow=require_pillow,
+    )
+    if report.errors:
+        return None, report, None
 
     if report.warnings and report.status == "ok":
         report.status = "warn"
-    return mod, report
+    return mod, report, icon_hashes
+
+
+def flag_duplicate_icons(
+    icon_records: dict[str, tuple[str, str]],
+    reports_by_id: dict[str, ModReport],
+) -> None:
+    """Warn when distinct mod IDs share identical or near-identical icons (impersonation signal)."""
+    by_sha: dict[str, list[str]] = {}
+    items = sorted(icon_records.items())
+    for mod_id, (sha, _) in items:
+        by_sha.setdefault(sha, []).append(mod_id)
+
+    for sha, ids in by_sha.items():
+        if len(ids) > 1:
+            joined = ", ".join(ids)
+            for mod_id in ids:
+                rep = reports_by_id.get(mod_id)
+                if rep:
+                    rep.warnings.append(f"Icon matches exact SHA-256 of other mod(s): {joined}")
+
+    for idx, (id_a, (sha_a, dhash_a)) in enumerate(items):
+        for id_b, (sha_b, dhash_b) in items[idx + 1 :]:
+            if sha_a == sha_b:
+                continue
+            if dhash_distance(dhash_a, dhash_b) <= 4:
+                for mid, other in ((id_a, id_b), (id_b, id_a)):
+                    rep = reports_by_id.get(mid)
+                    if rep:
+                        rep.warnings.append(f"Icon visually matches '{other}' (near-duplicate dHash)")
 
 
 def semantic_catalog_digest(mods: list[dict[str, Any]]) -> str:
@@ -1450,13 +1791,18 @@ def semantic_catalog_digest(mods: list[dict[str, Any]]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _escape_gh_annotation(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def emit_github_annotations(reports: list[ModReport]) -> None:
     for rep in reports:
         rel_file = rep.source.relative_to(ROOT).as_posix() if rep.source.is_relative_to(ROOT) else str(rep.source)
+        escaped_file = _escape_gh_annotation(rel_file)
         for warn in rep.warnings:
-            print(f"::warning file={rel_file}::{warn}")
+            print(f"::warning file={escaped_file}::{_escape_gh_annotation(warn)}")
         for err in rep.errors:
-            print(f"::error file={rel_file}::{err}")
+            print(f"::error file={escaped_file}::{_escape_gh_annotation(err)}")
 
 
 def render_markdown_summary(
@@ -1466,7 +1812,7 @@ def render_markdown_summary(
     changed: Optional[bool],
     mode_label: str,
 ) -> str:
-    counts = {s: 0 for s in ("ok", "cached", "skipped", "removed", "warn", "error")}
+    counts = {s: 0 for s in ("ok", "cached", "frozen", "skipped", "removed", "unavailable", "warn", "error")}
     for rep in reports:
         counts[rep.status] = counts.get(rep.status, 0) + 1
 
@@ -1475,8 +1821,9 @@ def render_markdown_summary(
         "",
         (
             f"- **Mods checked**: {len(reports)} | **OK**: {counts['ok']} | "
-            f"**Cached**: {counts['cached']} | **Skipped**: {counts['skipped']} | "
-            f"**Removed**: {counts['removed']} | **Warnings**: {counts['warn']} | **Errors**: {counts['error']}"
+            f"**Cached**: {counts['cached']} | **Frozen**: {counts['frozen']} | "
+            f"**Skipped**: {counts['skipped']} | **Removed**: {counts['removed']} | "
+            f"**Unavailable**: {counts['unavailable']} | **Warnings**: {counts['warn']} | **Errors**: {counts['error']}"
         ),
     ]
     if catalog_size_bytes is not None:
@@ -1490,10 +1837,11 @@ def render_markdown_summary(
         "| --- | --- | --- | --- | ---: | --- | --- |",
     ])
     for rep in reports:
-        detail = "; ".join(rep.errors or rep.warnings or ([rep.note] if rep.note else [])) or "-"
+        combined = rep.errors + rep.warnings + rep.notes + ([rep.note] if rep.note else [])
+        detail = "; ".join(combined) or "-"
         detail = detail.replace("|", "\\|").replace("\n", " ")
-        if len(detail) > 140:
-            detail = detail[:137] + "…"
+        if len(detail) > 160:
+            detail = detail[:157] + "…"
         lines.append(
             f"| `{rep.mod_id}` | {rep.provider} | {rep.status.upper()} | "
             f"{rep.latest_version or '-'} | {rep.releases_count} | {rep.icon_summary} | {detail} |"
@@ -1505,16 +1853,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build and validate the LeviModHub catalog.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--pretty", action="store_true", help="Write indented catalog.json instead of minified JSON.")
-    parser.add_argument("--strict", action="store_true", help="Fail instead of falling back to previous catalog entries.")
+    parser.add_argument("--strict", action="store_true", help="Fail instead of falling back on transient errors.")
     parser.add_argument("--check-only", action="store_true", help="Validate mods without writing dist/catalog.json.")
     parser.add_argument("--changed-base", default="", help="Only build/validate mods changed relative to git ref.")
-    parser.add_argument("--only-changed-mods", action="store_true", help="With --changed-base, never expand to all mods when scripts/schemas change.")
+    parser.add_argument("--only-changed-mods", action="store_true", help="With --changed-base, check only changed mods.")
     parser.add_argument("--mods", default="", help="Comma-separated list of mod IDs to process.")
     parser.add_argument("--no-reuse", action="store_true", help="Do not reuse immutable releases from previous catalog.")
     parser.add_argument("--no-fallback", action="store_true", help="Skip fetching CATALOG_FALLBACK_URL.")
     parser.add_argument("--validate-icons", action="store_true", help="Validate local and remote mod icons.")
+    parser.add_argument("--normalize-icons", action="store_true", help="Re-encode icons to dist/icons/ and add icon_sha256.")
+    parser.add_argument("--sweep-links", action="store_true", help="HEAD-check release links and prune 404/410 entries in catalog.")
+    parser.add_argument("--clamav", action="store_true", help="Run opt-in ClamAV scan when validating icons.")
     parser.add_argument("--require-clamav", action="store_true", help="Fail if clamscan is unavailable during icon checks.")
-    parser.add_argument("--require-all-decoders", action="store_true", help="Fail if Pillow or pillow-jxl-plugin is missing.")
+    parser.add_argument("--require-pillow", action="store_true", help="Fail if Pillow is missing during icon checks.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent mod fetch workers.")
     parser.add_argument("--summary-file", type=Path, default=None, help="Path for Markdown summary (defaults to GITHUB_STEP_SUMMARY).")
     parser.add_argument("--github-annotations", action="store_true", help="Emit GitHub ::warning:: and ::error:: lines.")
@@ -1526,11 +1877,10 @@ def main(argv: list[str] | None = None) -> int:
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     fallback_url = "" if args.no_fallback else os.environ.get("CATALOG_FALLBACK_URL", "").strip()
     hub_raw_base = _default_hub_raw_base()
+    hub_pages_base = _default_hub_pages_base()
 
     http = HttpClient(github_token=github_token)
     try:
-        previous_mods, previous_catalog = load_previous_catalog(http, fallback_url)
-
         all_sources = sorted(MODS_ROOT.glob("*/mod.json"))
         selected_sources = all_sources
         extra_reports: list[ModReport] = []
@@ -1564,8 +1914,19 @@ def main(argv: list[str] | None = None) -> int:
                             )
                         )
 
+        is_partial = len(selected_sources) != len(all_sources)
+        if is_partial and not args.check_only:
+            raise ValueError("Refusing to write partial catalog when filtering mods; pass --check-only")
+
+        previous_mods, previous_catalog = load_previous_catalog(http, fallback_url)
+        verified_urls: dict[str, str] = {}
+        if args.sweep_links and fallback_url and not args.check_only:
+            verified_url = fallback_url.rsplit("/", 1)[0] + "/verified.json"
+            verified_urls = load_verified_cache(http, verified_url)
+
         mods: list[dict[str, Any]] = []
         reports: list[ModReport] = list(extra_reports)
+        icon_records: dict[str, tuple[str, str]] = {}
 
         if selected_sources:
             max_workers = max(1, min(args.workers, len(selected_sources)))
@@ -1577,22 +1938,46 @@ def main(argv: list[str] | None = None) -> int:
                         previous_mods,
                         http,
                         hub_raw_base=hub_raw_base,
+                        hub_pages_base=hub_pages_base,
                         strict=args.strict,
                         reuse_immutable=not args.no_reuse,
                         validate_icons=args.validate_icons,
+                        normalize_icons=args.normalize_icons and not args.check_only,
+                        output_dir=None if args.check_only else args.output_dir,
+                        run_clamav=args.clamav,
                         require_clamav=args.require_clamav,
-                        require_all_decoders=args.require_all_decoders,
+                        require_pillow=args.require_pillow,
                     ): source
                     for source in selected_sources
                 }
                 for future in concurrent.futures.as_completed(future_map):
-                    mod, rep = future.result()
+                    src = future_map[future]
+                    try:
+                        mod, rep, icon_hashes = future.result()
+                    except Exception as error:
+                        rep = ModReport(
+                            mod_id=src.parent.name,
+                            source=src,
+                            status="error",
+                            errors=[f"Unhandled worker error: {error}"],
+                        )
+                        mod = None
+                        icon_hashes = None
                     reports.append(rep)
                     if mod is not None:
                         mods.append(mod)
+                        if icon_hashes is not None:
+                            icon_records[mod["id"]] = icon_hashes
+
+        reports_by_id = {r.mod_id: r for r in reports}
+        if icon_records:
+            flag_duplicate_icons(icon_records, reports_by_id)
+
+        errors = [r for r in reports if r.status == "error"]
+        if not errors and args.sweep_links and not args.check_only:
+            mods, verified_urls = sweep_dead_links(mods, reports_by_id, http, verified_urls)
 
         reports.sort(key=lambda r: r.mod_id)
-        errors = [r for r in reports if r.status == "error"]
 
         if args.github_annotations or os.environ.get("GITHUB_ACTIONS") == "true":
             emit_github_annotations(reports)
@@ -1641,6 +2026,11 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(meta, indent=2) + "\n",
                 encoding="utf-8",
             )
+            if args.sweep_links:
+                (args.output_dir / "verified.json").write_text(
+                    json.dumps({"updated_at": generated_at, "urls": verified_urls}, separators=(",", ":")),
+                    encoding="utf-8",
+                )
 
         summary_md = render_markdown_summary(
             reports,
