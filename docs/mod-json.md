@@ -16,7 +16,7 @@ Only `id` is required for every provider; each provider section below lists just
 | `info` / `overrides` | object | No | Hub-level metadata overrides/fallbacks (`name`, `author`, `summary`, `description`, `homepage_url`, `icon_url`, `icon`, `tags`, `license`, `screenshots`, `links`, `dependencies`, `min_launcher_version`). |
 | `release_assets` | object | No | Override or default asset rules (`include`, `exclude`, `labels`, `abis`). |
 | `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
-| `release_overrides` | object | No | Per-release overrides keyed by catalog version. See [Overriding a single release](#overriding-a-single-release). |
+| `release_overrides` | object | No | Per-release overrides keyed by catalog version. See [Overriding a single release](#4-overriding-a-single-release). |
 | `shared_icon_ok` | boolean | No | Set `true` when multiple mods intentionally share author branding to suppress duplicate-icon warnings. |
 | `icon_normalize` | string | No | `"webp-lossless"` (default), `"webp-lossy"`, or `"preserve"` (keeps original bytes; enforces ≤1024 px and ≤1 MiB). |
 | `deprecated` | boolean | No | Marks the mod as deprecated in `catalog.json`. |
