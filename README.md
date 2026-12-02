@@ -1,6 +1,6 @@
 # LeviModHub
 
-[LeviModHub](https://github.com/QYCottage/LeviModHub) publishes a mod catalog for Minecraft: Bedrock launchers. `catalog.json` is a plain HTTPS document with no client-specific format, so any launcher that reads it can offer these mods; [LeviLauncher](https://github.com/LiteLDev/LeviLauncher-Android) for Android is the reference consumer.
+[LeviModHub](https://github.com/QYCottage/LeviModHub) publishes a mod catalog for Minecraft: Bedrock launchers. `catalog.json` is a plain HTTPS document with no client-specific format, so any launcher that reads it can offer these mods; [LeviLauncher](https://github.com/LiteLDev/LeviLauncher-Android) for Android is the reference consumer: it has read this catalog since **v1.5.22**, and `schema_version: 2` since **v1.5.23**.
 
 A mod can be registered here as a static entry, or it can publish its own manifest so that new releases are discovered automatically — from GitHub Releases, or from a stable `levimod.json` URL.
 
@@ -15,7 +15,14 @@ Discord developers can publish releases and updates using `[LeviMod]` messages i
 | [Discord publishing](docs/discord-publishing.md) | Publishing a release from a forum post with `[LeviMod]`, and who is allowed to. |
 | [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Icon formats and normalization, what lands in `dist/`, and what the workflows check. |
 | [Hub behavior & error handling](docs/hub-behavior.md) | What a build reports, when it warns instead of failing, and what it caches. |
+| [Good practice](docs/good-practice.md) | Versioning, tagging and release habits that keep a mod updating without surprises. |
 | [Changelog](CHANGELOG.md) | Catalog format versions and how they map to `schema_version`. |
+
+## Catalog format
+
+`catalog.json` is published at `schema_version: 2`. Within that, this repository currently produces the **2.1.0** shape, which is a strict extension of 2.0.0: every 2.0.0 field keeps its name, type and meaning, and everything added since is optional.
+
+A launcher or tool written against 2.0.0 keeps working unchanged. It ignores fields it does not recognise — but it will not display or act on them either, so `license`, `screenshots`, `links`, `deprecated`, `abi` and `min_launcher_version` are simply invisible until the reader is updated. Nothing breaks; some of the catalog goes unused. [CHANGELOG.md](CHANGELOG.md) lists exactly what 2.1.0 added.
 
 Each mod carries `summary` for the mod card, `description` for the full explanation, and a `changelog` per release. Set `info.summary` and a top-level `changelog` in the manifest to control them; when `summary` is absent the hub derives one from `description`. URL registrations can keep immutable snapshots in `metadata_urls`, newest first, so closely spaced updates preserve release history.
 
@@ -48,6 +55,7 @@ Example:
       "HUD"
     ]
   },
+  "changelog": "First release.",
   "release_assets": {
     "include": [
       "*.levipack",
@@ -56,10 +64,21 @@ Example:
     "labels": {
       "YourMod.levipack": "LeviPack",
       "libYourMod.so": "Native library"
+    },
+    "abis": {
+      "libYourMod.so": "arm64-v8a"
     }
   }
 }
 ```
+
+Optional, and worth setting when they apply:
+
+- `changelog` — release notes. The catalog keeps a 500-character preview and links the full text through `changelog_url`.
+- `prerelease: true` — keeps a release out of the catalog unless the mod sets `include_prereleases`.
+- `release_assets.abis` — maps asset filenames to ABIs so a client picks the right one instead of guessing.
+- `min_launcher_version` — refuses the release to clients older than this.
+- `info.summary`, `info.license`, `info.screenshots`, `info.links` — used by readers on catalog 2.1.0, ignored by older ones.
 
 Then add this to LeviModHub:
 
