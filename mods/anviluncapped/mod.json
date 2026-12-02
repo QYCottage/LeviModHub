@@ -4,7 +4,8 @@
   "repository": "TANGY009/AnvilUncapped",
   "metadata_path": "levimod.json",
   "bootstrap_ref": "main",
+  "manifest_mode": "branch_only",
   "include_prereleases": false,
   "max_releases": 20,
-  "enabled": false
+  "enabled": true
 }

@@ -651,6 +651,71 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertFalse((out_dir / ".icons-staging").exists())
             self.assertFalse((out_dir / "catalog.json").exists())
 
+    def test_branch_only_reuses_previous_on_manifest_error_and_icon_cache_dedupes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "m"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "m",
+                    "provider": "github",
+                    "repository": "dev/m",
+                    "manifest_mode": "branch_only",
+                    "fallback_refs": ["main"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            prev = {
+                "m": {
+                    "id": "m",
+                    "name": "M",
+                    "author": "Dev",
+                    "description": "D",
+                    "summary": "D",
+                    "tags": [],
+                    "releases": [{"version": "1.0.0", "published_at": "2026-10-01T00:00:00Z"}],
+                }
+            }
+            fh = FakeHttpClient(
+                json_map={
+                    "https://api.github.com/repos/dev/m/releases?per_page=20": [
+                        {
+                            "tag_name": "v1.1.0",
+                            "published_at": "2026-11-01T00:00:00Z",
+                            "assets": [{"name": "M.levipack", "browser_download_url": "https://github.com/dev/m/releases/download/v1.1.0/M.levipack"}],
+                        }
+                    ]
+                }
+            )
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                prev,
+                fh,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                keep_going=True,
+                reuse_immutable=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+            self.assertEqual(rep.status, "frozen")
+            self.assertEqual(mod["releases"][0]["version"], "1.0.0")
+
+        png = _make_pillow_bytes("PNG", (64, 64))
+        cache = build_catalog.IconNormCache()
+        with mock.patch("build_catalog.normalize_icon_bytes", wraps=icon_validator.normalize_icon_bytes) as norm_spy:
+            n1, hit1 = cache.get_or_normalize(png)
+            n2, hit2 = cache.get_or_normalize(png)
+        self.assertFalse(hit1)
+        self.assertTrue(hit2)
+        self.assertEqual(n1.sha256, n2.sha256)
+        self.assertEqual(norm_spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

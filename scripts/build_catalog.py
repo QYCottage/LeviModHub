@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from icon_validator import (  # noqa: E402
     LOCAL_ICON_EXTENSIONS,
     IconValidationResult,
+    NormalizedIcon,
     dhash_distance,
     normalize_icon_bytes,
     validate_icon_bytes,
@@ -73,12 +74,39 @@ class ResourceNotFound(RuntimeError):
     """HTTP 404 or 410 permanent missing resource."""
 
 
+class RepositoryNotFoundError(ResourceNotFound):
+    """GitHub repository itself returned 404 (deleted or private)."""
+
+
 class TransientHttpError(RuntimeError):
     """Temporary network/HTTP failure after exhausting retries."""
 
 
 class RepositoryMovedError(RuntimeError):
     """GitHub repository redirected to a different owner/name."""
+
+
+class PolicyValidationError(ValueError):
+    """Hard policy violation (such as missing sha256 on direct downloads) that must not freeze."""
+
+
+class IconNormCache:
+    """Thread-safe cache reusing normalized icons across identical raw images in a build."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_raw_sha256: dict[str, NormalizedIcon] = {}
+
+    def get_or_normalize(self, raw_bytes: bytes) -> tuple[NormalizedIcon, bool]:
+        raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+        with self._lock:
+            cached = self._by_raw_sha256.get(raw_sha)
+            if cached is not None:
+                return cached, True
+        norm = normalize_icon_bytes(raw_bytes)
+        with self._lock:
+            existing = self._by_raw_sha256.setdefault(raw_sha, norm)
+            return existing, existing is not norm
 
 
 def _default_hub_raw_base() -> str:
@@ -1029,7 +1057,7 @@ def load_github_mod(
                 raise ValueError(f"Repository {repository} is archived") from err
             raise ValueError(f"GitHub releases endpoint returned 404 for {repository}") from err
         except ResourceNotFound as repo_err:
-            raise ResourceNotFound(f"Repository {repository} does not exist or is private") from repo_err
+            raise RepositoryNotFoundError(f"Repository {repository} does not exist or is private") from repo_err
 
     effective_repository = repository
     if redirects:
@@ -1109,30 +1137,30 @@ def load_github_mod(
 
         published_at = (release.get("published_at") or release.get("created_at")).strip()
 
+        cached_rel = cached_index.get((expected_version, published_at))
+        if idx > 0 and cached_rel is not None:
+            preliminary_assets = collect_release_assets(
+                effective_repository, release, {}, registration, override_mode, source, prev_sha_map
+            )
+            cached_assets = cached_rel.get("assets") or []
+            if (
+                len(cached_assets) == len(preliminary_assets)
+                and [(a.get("name"), a.get("download_url")) for a in cached_assets]
+                == [(a["name"], a["download_url"]) for a in preliminary_assets]
+            ):
+                used_cache = True
+                reused = dict(cached_rel)
+                reused["changelog"] = normalize_changelog(reused.get("changelog"), source)
+                if reused.get("source_url") and not reused.get("changelog_url"):
+                    reused["changelog_url"] = reused["source_url"]
+                return reused, None, tag
+
         if manifest_mode in ("branch_only", "mod_json_only"):
             manifest = shared_manifest or {}
             manifest_ref = shared_ref or tag
             manifest_source = shared_source
             manifest_version = expected_version
         else:
-            cached_rel = cached_index.get((expected_version, published_at))
-            if idx > 0 and cached_rel is not None:
-                preliminary_assets = collect_release_assets(
-                    effective_repository, release, {}, registration, override_mode, source, prev_sha_map
-                )
-                cached_assets = cached_rel.get("assets") or []
-                if (
-                    len(cached_assets) == len(preliminary_assets)
-                    and [(a.get("name"), a.get("download_url")) for a in cached_assets]
-                    == [(a["name"], a["download_url"]) for a in preliminary_assets]
-                ):
-                    used_cache = True
-                    reused = dict(cached_rel)
-                    reused["changelog"] = normalize_changelog(reused.get("changelog"), source)
-                    if reused.get("source_url") and not reused.get("changelog_url"):
-                        reused["changelog_url"] = reused["source_url"]
-                    return reused, None, tag
-
             manifest_ref = tag
             manifest = None
             manifest_source = f"{effective_repository}@{tag}/{metadata_path}"
@@ -1318,7 +1346,7 @@ def _release_from_url_manifest(
             asset["size"] = size
         digest = normalize_digest(download.get("sha256"))
         if not digest:
-            raise ValueError(f"{metadata_url}: direct downloads require a sha256 digest")
+            raise PolicyValidationError(f"{metadata_url}: direct downloads require a sha256 digest")
         asset["sha256"] = digest
         rel["assets"] = [asset]
     else:
@@ -1434,6 +1462,8 @@ def _process_mod_icon(
     normalize_icons: bool,
     icons_staging_dir: Optional[Path],
     hub_pages_base: str,
+    previous_mod: Optional[dict[str, Any]] = None,
+    icon_cache: Optional[IconNormCache] = None,
     run_clamav: bool,
     require_clamav: bool,
     require_pillow: bool,
@@ -1483,13 +1513,18 @@ def _process_mod_icon(
 
     if normalize_icons and icons_staging_dir is not None and icon_res.raw_bytes is not None:
         try:
-            norm = normalize_icon_bytes(icon_res.raw_bytes)
+            if icon_cache is not None:
+                norm, cache_hit = icon_cache.get_or_normalize(icon_res.raw_bytes)
+            else:
+                norm, cache_hit = normalize_icon_bytes(icon_res.raw_bytes), False
             icons_staging_dir.mkdir(parents=True, exist_ok=True)
             icon_filename = f"{mod['id']}.{norm.ext}"
             (icons_staging_dir / icon_filename).write_bytes(norm.data)
             mod["icon_url"] = f"{hub_pages_base}/icons/{icon_filename}"
             mod["icon_sha256"] = norm.sha256
-            report.icon_summary = f"{norm.fmt} {norm.width}x{norm.height} (normalized)"
+            prev_same = isinstance(previous_mod, dict) and previous_mod.get("icon_sha256") == norm.sha256
+            tag_label = "reused" if (cache_hit or prev_same) else "normalized"
+            report.icon_summary = f"{norm.fmt} {norm.width}x{norm.height} ({tag_label})"
             return norm.sha256, norm.dhash
         except Exception as error:
             report.notes.append(f"Icon normalization skipped: {error}")
@@ -1681,6 +1716,7 @@ def process_single_mod(
     normalize_icons: bool,
     output_dir: Optional[Path] = None,
     icons_staging_dir: Optional[Path] = None,
+    icon_cache: Optional[IconNormCache] = None,
     run_clamav: bool,
     require_clamav: bool,
     require_pillow: bool,
@@ -1736,17 +1772,7 @@ def process_single_mod(
             report.status = "ok"
         else:
             raise ValueError(f"{source}: provider must be static, github, or url")
-    except TransientHttpError as error:
-        if previous is not None and not strict:
-            mod = dict(previous)
-            pinned_ver = (mod.get("releases") or [{}])[0].get("version", "?")
-            report.status = "frozen"
-            report.warnings.append(f"{error}; frozen at v{pinned_ver}")
-        else:
-            report.status = "error"
-            report.errors.append(str(error))
-            return None, report, None
-    except Exception as error:
+    except (RepositoryNotFoundError, RepositoryMovedError, PolicyValidationError) as error:
         if keep_going:
             report.status = "unavailable"
             report.notes.append(str(error))
@@ -1754,6 +1780,20 @@ def process_single_mod(
             report.status = "error"
             report.errors.append(str(error))
         return None, report, None
+    except Exception as error:
+        if previous is not None and not strict:
+            mod = dict(previous)
+            pinned_ver = (mod.get("releases") or [{}])[0].get("version", "?")
+            report.status = "frozen"
+            report.warnings.append(f"{error}; frozen at v{pinned_ver}")
+        else:
+            if keep_going:
+                report.status = "unavailable"
+                report.notes.append(str(error))
+            else:
+                report.status = "error"
+                report.errors.append(str(error))
+            return None, report, None
 
     mod = _apply_legacy_names(mod, previous_mods)
     report.releases_count = len(mod.get("releases", []))
@@ -1769,6 +1809,8 @@ def process_single_mod(
         normalize_icons=normalize_icons,
         icons_staging_dir=staging_target,
         hub_pages_base=hub_pages_base,
+        previous_mod=previous,
+        icon_cache=icon_cache,
         run_clamav=run_clamav,
         require_clamav=require_clamav,
         require_pillow=require_pillow,
@@ -1983,6 +2025,7 @@ def main(argv: list[str] | None = None) -> int:
         mods: list[dict[str, Any]] = []
         reports: list[ModReport] = list(extra_reports)
         icon_records: dict[str, tuple[str, str]] = {}
+        icon_cache = IconNormCache()
 
         if selected_sources:
             max_workers = max(1, min(args.workers, len(selected_sources)))
@@ -2001,6 +2044,7 @@ def main(argv: list[str] | None = None) -> int:
                         validate_icons=args.validate_icons,
                         normalize_icons=args.normalize_icons and not args.check_only,
                         icons_staging_dir=staging_icons_dir,
+                        icon_cache=icon_cache,
                         run_clamav=args.clamav,
                         require_clamav=args.require_clamav,
                         require_pillow=args.require_pillow,
