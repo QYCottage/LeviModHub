@@ -15,7 +15,7 @@ Icons are normalised to what Android clients decode natively (`BitmapFactory`, A
 
 ## 2. `catalog.json` & generated artifacts (`dist/`)
 
-`catalog.json` is minified JSON with `schema_version: 2`. Every field below is optional; a reader that ignores unknown keys works unchanged.
+`catalog.json` is minified JSON with `schema_version: 2` — no indentation and no trailing newline, roughly a third of the pretty-printed size. Every field below is optional; a reader that ignores unknown keys works unchanged. [CHANGELOG.md](../CHANGELOG.md) tracks what each catalog version added.
 
 - **Top-level**: `generated_at`.
 - **Per mod**: `latest_version`, `updated_at`, `readme_url`, `icon_sha256`, `license`, `screenshots`, `dependencies`, `min_launcher_version`, `deprecated`, `deprecation_reason`, `replaced_by` (`description` capped at `1000` chars).

@@ -5,19 +5,18 @@ All notable changes to the LeviModHub catalog format are documented in this file
 The format is versioned with [Semantic Versioning](https://semver.org/spec/v2.0.0.html),
 and this file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## How this version relates to `schema_version`
+## How the version here relates to `schema_version`
 
 `schema_version` is the integer a launcher checks before it will read the file.
-It stays at **`2`**, and that is deliberate: a reader rejects any value it does
-not recognise, so bumping it would break every installed client rather than
-announce an addition. The version below therefore tracks the documented shape of
-the catalog, which only ever grows — a consumer written against 2.0.0 keeps
-working against 2.1.0 because every new field is optional.
+It stays at **`2`**, deliberately. A reader rejects any value it does not
+recognise, so raising it would break every installed client rather than announce
+an addition. The version below tracks the documented shape of the catalog, which
+only ever grows: a consumer written against 2.0.0 keeps working against 2.1.0
+because every new field is optional and every old field keeps its meaning.
 
-Treat a **minor** bump as "new optional fields, old readers unaffected", and a
-**major** bump as "a reader must be updated before it can read this" — which is
-exactly what a `schema_version` change would mean, so the two would move
-together.
+- **Minor** — new optional fields or files. Old readers are unaffected.
+- **Major** — a reader must be updated before it can read the file. This is
+  exactly what a `schema_version` change would mean, so the two move together.
 
 ## [Unreleased]
 
@@ -25,66 +24,101 @@ Nothing yet.
 
 ## [2.1.0] - 2026-12-02
 
-Everything here is additive. A launcher written against 2.0.0 ignores the new
-fields and continues to work unchanged.
+Everything below is additive for consumers. A launcher written against 2.0.0
+ignores the new fields and continues to work.
 
 ### Added
 
-- **Top level**: `generated_at`, the build timestamp, so a client can tell how
-  old the document is without relying on HTTP headers alone.
-- **Per mod**: `latest_version`, `updated_at`, `readme_url`, `icon_sha256`,
+**In the catalog document**
+
+- `generated_at` at the top level, so a client can see how old the document is
+  without depending on HTTP headers.
+- Per mod: `latest_version`, `updated_at`, `readme_url`, `icon_sha256`,
   `license`, `screenshots`, `links` (`source_url`, `issues_url`, `discord_url`,
   `donate_url`, `wiki_url`), `architectures`, `dependencies`,
-  `min_launcher_version`, `deprecated`, `deprecation_reason` and `replaced_by`.
-- **Per release**: `changelog_url`, `prerelease`, `architectures` and
+  `min_launcher_version`, `deprecated`, `deprecation_reason`, `replaced_by`.
+- Per release: `changelog_url`, `prerelease`, `architectures`,
   `min_launcher_version`.
-- **Per asset**: `abi`, either declared through `release_assets.abis` or inferred
-  from the file name.
-- **`.mcmod`** is accepted as a direct asset extension alongside `.levipack`,
-  `.zip` and `.so`.
-- **Published files**: `meta.json` (mod count, semantic digest, `changed` flag,
-  byte size), `verified.json` (link-sweep timestamps) and `icons/<id>.webp`
-  (hub-hosted, metadata-stripped icons referenced by `icon_url`).
+- Per asset: `abi`, either declared through `release_assets.abis` or inferred
+  from the file name (`libFoo-arm64-v8a.so` → `arm64-v8a`).
+- `.mcmod` is accepted as a direct asset extension alongside `.levipack`, `.zip`
+  and `.so`.
+
+**Alongside it, in `dist/`**
+
+- `meta.json` — `mod_count`, `sha256` (a digest of the semantic content, not of
+  the bytes), `changed`, `size_bytes`. Small enough for a client to poll before
+  deciding to download the catalog.
+- `verified.json` — `{ "urls": { "<url>": "<last verified ISO-8601>" } }`, the
+  bookkeeping behind the incremental link sweep.
+- `icons/<id>.webp` — the icon the catalog points at, hosted here rather than
+  upstream.
 
 ### Changed
 
-- `description` is capped at 1 000 characters in the catalog. The full text
-  remains available from the upstream manifest.
-- `changelog` is reduced to a 280-character preview on each release;
-  `changelog_url` carries the full release notes.
+- **`catalog.json` is minified.** No indentation and no trailing newline, which
+  is roughly a third of the bytes of the previous pretty-printed output.
+  `meta.json` reports the result as `size_bytes`. If you need to read it by hand,
+  `python -m json.tool` is one pipe away.
+- `description` is capped at 1 000 characters in the catalog. The builder trims
+  and warns; it never drops the mod over it.
+- `changelog` is a 280-character preview. `changelog_url` carries the full notes
+  and is set for every release that has a release page.
 - `icon_url` points at a hub-hosted WebP rather than the upstream file, so the
-  bytes served are the bytes that were validated.
-- `assets[].sha256` is a bare 64-character hex digest. A `sha256:` prefix from
-  the GitHub API or a manifest is normalised away.
+  bytes served are the bytes that were validated. PNG, WebP and JPEG are
+  accepted; JPEG XL and AVIF are not, because Android cannot decode them.
+- `assets[].sha256` is a bare 64-character lowercase hex digest. A `sha256:`
+  prefix from the GitHub API or a manifest is normalised away — a prefixed value
+  makes the launcher discard the asset rather than verify it.
+- `max_releases` has no upper bound. Values above 100 page through the Releases
+  API instead of being clamped to a single page.
 
 ### Fixed
 
 - A release whose download URL no longer resolves is pruned from `catalog.json`
-  instead of being offered to clients as a broken link.
+  instead of being offered as a broken link.
 - A release whose metadata came from a mutable branch manifest is no longer
-  cached once it ages out, so compatibility data cannot go stale.
-- An asset that GitHub reports without a digest is hashed by the builder rather
-  than published unverified.
+  cached after it ages out, so compatibility data cannot silently go stale.
+- An asset GitHub reports without a digest is hashed by the builder instead of
+  being published unverified, and a stored digest is discarded when the asset's
+  byte size changes under the same URL.
+- One failed release freezes that release only; the rest of the mod still
+  publishes.
+
+### Operations
+
+Not part of the format, but they change what a build reports.
+
+- Every message carries a stage (`manifest`, `source`, `assets`, `digest`,
+  `compatibility`, `cache`, `icon`, `catalog`, `policy`) and a severity, and the
+  summary says whether a mod was published, retained from the previous catalog,
+  skipped, dropped or failed.
+- The summary names how old the previous catalog is, and flags it once it is
+  more than a week old.
+- Missing digests are backfilled newest-release-first under a per-build budget
+  (`--hash-max-assets`, `--hash-max-bytes`), so a cold catalog fills in over
+  several runs instead of never.
+- Releases already described by the previous catalog are carried forward
+  untouched rather than re-fetched.
 
 ### Removed
 
-- Nothing. Every 2.0.0 field is still emitted with the same meaning.
+Nothing. Every 2.0.0 field is still emitted, with the same meaning.
 
 ## [2.0.0] - 2025-01-01
 
-The `schema_version: 2` catalog that LeviModHub has published since its first
-release. Baseline, recorded here so the shape of 2.1.0 has something to be
-compared against.
+The `schema_version: 2` catalog LeviModHub has published since its first release.
+Recorded here so 2.1.0 has something to be compared against.
 
 ### Added
 
-- **Top level**: `schema_version`, `mods`.
-- **Per mod**: `id`, `name`, `author`, `description`, `summary`, `homepage_url`,
+- Top level: `schema_version`, `mods`.
+- Per mod: `id`, `name`, `author`, `description`, `summary`, `homepage_url`,
   `tags`, `icon_url`, `releases`, `legacy_names`.
-- **Per release**: `version`, `minecraft_versions`, `download_type`, `assets`,
+- Per release: `version`, `minecraft_versions`, `download_type`, `assets`,
   `download_url` (for `browser` and `ad` releases), `published_at`, `changelog`,
   `source_url`.
-- **Per asset**: `name`, `label`, `download_url`, `size`, `sha256`.
+- Per asset: `name`, `label`, `download_url`, `size`, `sha256`.
 
 [Unreleased]: https://github.com/QYCottage/LeviModHub/compare/catalog-2.1.0...HEAD
 [2.1.0]: https://github.com/QYCottage/LeviModHub/releases/tag/catalog-2.1.0
