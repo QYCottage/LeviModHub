@@ -113,6 +113,9 @@ predate this release but were never given a version of their own:
 
 Not part of the format, but they change what a build reports.
 
+- `dist/catalog.json`, `meta.json` and `verified.json` are written through a temp
+  file and renamed, so a crash mid-write leaves the previous catalog serving
+  rather than a truncated one.
 - The build summary is sectioned rather than one wide table: the deployed catalog
   URL and counts first, then **Not published**, **Excluded releases** (one row per
   release, linked to it on GitHub, with the reason), **Icons processed** and

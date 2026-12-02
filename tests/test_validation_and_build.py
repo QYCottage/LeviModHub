@@ -1335,6 +1335,32 @@ class CatalogBuilderTests(unittest.TestCase):
                 {"release_overrides": {"1.0.0": {"assets": ["readme.txt"]}}}, "mod.json"
             )
 
+    def test_atomic_write_leaves_the_old_file_when_the_swap_fails(self):
+        """A failure between write and rename must not truncate the live file."""
+        import unittest.mock as mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "catalog.json"
+            target.write_text('{"old": true}', encoding="utf-8")
+
+            with mock.patch("os.replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    build_catalog._atomic_write_text(target, '{"new": true}')
+
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"old": true}')
+            self.assertEqual(
+                [p.name for p in Path(tmp).iterdir()], ["catalog.json"],
+                "the temp file must not be left behind",
+            )
+
+    def test_atomic_write_replaces_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "catalog.json"
+            target.write_text("old", encoding="utf-8")
+            build_catalog._atomic_write_text(target, "new")
+            self.assertEqual(target.read_text(encoding="utf-8"), "new")
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["catalog.json"])
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"

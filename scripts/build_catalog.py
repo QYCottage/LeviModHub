@@ -2797,16 +2797,27 @@ def render_markdown_summary(
 
     published = [r for r in reports if r.status in ("ok", "cached", "warn", "frozen")]
     skipped_mods = [r for r in reports if r.status == "skipped"]
+    # In a filtered PR build every untouched mod is reported as skipped; one line
+    # is enough for those, or they bury the mods the PR actually changed.
+    untouched = [r for r in skipped_mods if r.note == "unchanged in PR"]
+    skipped_mods = [r for r in skipped_mods if r.note != "unchanged in PR"]
+    removed = [r for r in reports if r.status == "removed"]
     dropped = [r for r in reports if r.status == "unavailable"]
     failed = [r for r in reports if r.status == "error"]
     releases_published = sum(r.releases_count for r in published)
     releases_excluded = sum(len(r.skips) for r in reports)
 
     lines = [f"## LeviModHub {mode_label}", ""]
-    lines.append(
-        f"- **Mods**: {len(reports)} checked · **{len(published)} published** · "
-        f"{len(skipped_mods)} skipped · {len(dropped)} dropped · {len(failed)} failed"
-    )
+    summary_bits = [f"**{len(published)} published**", f"{len(skipped_mods)} skipped"]
+    if removed:
+        summary_bits.append(f"{len(removed)} removed")
+    if dropped:
+        summary_bits.append(f"{len(dropped)} dropped")
+    if failed:
+        summary_bits.append(f"{len(failed)} failed")
+    lines.append(f"- **Mods**: {len(reports)} checked · " + " · ".join(summary_bits))
+    if untouched:
+        lines.append(f"- **Unchanged**: {len(untouched)} mods not rebuilt")
     lines.append(
         f"- **Releases**: **{releases_published} published** · {releases_excluded} excluded"
     )
@@ -2821,11 +2832,13 @@ def render_markdown_summary(
         lines.append(f"- **Previous catalog**: {fallback_note}")
 
     # 1. mods that were not published at all
-    if skipped_mods or dropped or failed:
+    if skipped_mods or removed or dropped or failed:
         lines.extend(["", "### Not published", "", "| Mod | Outcome | Reason |", "| --- | --- | --- |"])
         for rep in skipped_mods:
             reason = rep.note or "disabled"
             lines.append(f"| {_mod_link(rep)} | skipped | {_cell(reason)} |")
+        for rep in removed:
+            lines.append(f"| {_mod_link(rep)} | removed | {_cell(rep.note or 'deleted')} |")
         for rep in dropped:
             reason = (rep.errors + rep.warnings)[0] if (rep.errors or rep.warnings) else "no releases"
             lines.append(f"| {_mod_link(rep)} | dropped | {_cell(reason)} |")
@@ -2951,6 +2964,22 @@ def _select_sources(args: argparse.Namespace) -> tuple[list[Path], list[Path], l
     return all_sources, all_sources, extra_reports
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write through a temp file in the same directory, then rename.
+
+    ``os.replace`` is atomic within one filesystem, so a reader never sees a
+    half-written file and a crash mid-write leaves the previous one intact. A
+    plain ``write_text`` truncates first, which would publish a broken catalog.
+    """
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
 def _write_outputs(
     args: argparse.Namespace,
     mods: list[dict[str, Any]],
@@ -2979,7 +3008,7 @@ def _write_outputs(
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     out_path = args.output_dir / "catalog.json"
-    out_path.write_text(serialized, encoding="utf-8")
+    _atomic_write_text(out_path, serialized)
     catalog_size = out_path.stat().st_size
 
     if staging_icons_dir is not None and staging_icons_dir.exists():
@@ -2988,7 +3017,8 @@ def _write_outputs(
             shutil.rmtree(final_icons_dir)
         os.replace(staging_icons_dir, final_icons_dir)
 
-    (args.output_dir / "meta.json").write_text(
+    _atomic_write_text(
+        args.output_dir / "meta.json",
         json.dumps(
             {
                 "schema_version": 2,
@@ -3001,12 +3031,11 @@ def _write_outputs(
             indent=2,
         )
         + "\n",
-        encoding="utf-8",
     )
     if args.sweep_links:
-        (args.output_dir / "verified.json").write_text(
+        _atomic_write_text(
+            args.output_dir / "verified.json",
             json.dumps({"updated_at": generated_at, "urls": verified_urls}, separators=(",", ":")),
-            encoding="utf-8",
         )
     return catalog_size, changed
 
