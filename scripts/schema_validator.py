@@ -87,6 +87,23 @@ def validate_with_schema(
     return errors
 
 
+def collect_schema_errors(data: Any, schema_name: str) -> list[tuple[str, str]]:
+    """Return (top-level field, message) pairs for a schema violation.
+
+    The field is the first path segment, which is what a caller needs to decide
+    whether a hub-level override repairs the problem. Empty string for a root
+    violation.
+    """
+    if Draft202012Validator is None:
+        return []
+    validator = Draft202012Validator(_load_schema(schema_name), format_checker=FormatChecker())
+    issues: list[tuple[str, str]] = []
+    for err in sorted(validator.iter_errors(data), key=lambda e: list(e.path)):
+        field = ".".join(str(part) for part in err.path)
+        issues.append((field, err.message))
+    return issues
+
+
 def validate_mod_registration_file(
     path: Path,
     *,

@@ -751,6 +751,47 @@ class CatalogBuilderTests(unittest.TestCase):
                 build_catalog._normalize_icon_with_fallback(b"raw", "webp-lossy", None)
         self.assertEqual(calls, ["webp-lossy"])
 
+    @unittest.skipIf(schema_validator.Draft202012Validator is None, "jsonschema not installed")
+    def test_manifest_schema_error_downgraded_only_when_overridden(self):
+        """--strict must not reject a field that mod.json replaces."""
+        manifest = {
+            "schema_version": 1,
+            "id": "m",
+            "version": "1.0",
+            "info": {"name": "n", "author": "a", "description": "d"},
+            "minecraft_versions": [">=1.26.xx.x"],
+        }
+
+        with self.assertRaises(ValueError):
+            build_catalog._check_manifest_schema(manifest, {}, "fallback", "src", strict=True)
+
+        warnings_out = []
+        build_catalog._check_manifest_schema(
+            manifest, {}, "fallback", "src", strict=False, warnings_out=warnings_out
+        )
+        self.assertTrue(any("minecraft_versions" in w for w in warnings_out))
+
+        notes_out = []
+        build_catalog._check_manifest_schema(
+            manifest,
+            {"override_mode": "override", "minecraft_versions": ["1.26.X.X"]},
+            "override",
+            "src",
+            strict=True,
+            notes_out=notes_out,
+        )
+        self.assertTrue(any("replaced by mod.json" in n for n in notes_out))
+
+        # overriding an unrelated field must not silence the violation
+        with self.assertRaises(ValueError):
+            build_catalog._check_manifest_schema(
+                manifest,
+                {"override_mode": "override", "info": {"summary": "x"}},
+                "override",
+                "src",
+                strict=True,
+            )
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"

@@ -56,6 +56,7 @@ from schema_validator import (  # noqa: E402
     SHA256_PATTERN,
     is_valid_iso8601,
     validate_mod_registration_file,
+    collect_schema_errors,
     validate_with_schema,
 )
 
@@ -1093,12 +1094,89 @@ def _collect_fallback_refs(registration: dict[str, Any]) -> list[str]:
     return refs
 
 
+_INFO_OVERRIDE_KEYS = (
+    "name",
+    "author",
+    "description",
+    "summary",
+    "homepage_url",
+    "icon_url",
+    "icon",
+    "tags",
+    "license",
+    "screenshots",
+    "links",
+    "architectures",
+    "dependencies",
+    "min_launcher_version",
+)
+
+
+def _field_path(path: str) -> str:
+    """Drop array indices so 'info.tags.0' compares as 'info.tags'."""
+    return ".".join(part for part in path.split(".") if part and not part.isdigit())
+
+
+def _overridden_fields(registration: dict[str, Any]) -> set[str]:
+    """Manifest field paths that this registration replaces in override mode."""
+    fields: set[str] = set()
+    if registration.get("minecraft_versions"):
+        fields.add("minecraft_versions")
+    for key in _INFO_OVERRIDE_KEYS:
+        if key in registration:
+            fields.add(f"info.{key}")
+    for block in ("info", "overrides"):
+        block_data = registration.get(block)
+        if isinstance(block_data, dict):
+            fields.update(f"info.{key}" for key in block_data)
+    return fields
+
+
+def _check_manifest_schema(
+    manifest: dict[str, Any],
+    registration: dict[str, Any],
+    override_mode: str,
+    source: Any,
+    *,
+    strict: bool,
+    warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
+) -> None:
+    """Report upstream schema violations, ignoring the ones an override repairs.
+
+    Validating the manifest before the merge made override_mode useless in CI: a
+    field the registration replaces still failed the build. A violation is only
+    fatal when nothing in mod.json replaces it.
+    """
+    issues = collect_schema_errors(manifest, "levimod.schema.json")
+    if not issues:
+        return
+    overridden = _overridden_fields(registration) if override_mode == "override" else set()
+    for raw_path, message in issues:
+        path = _field_path(raw_path)
+        if path in overridden:
+            if notes_out is not None:
+                notes_out.append(
+                    f"{source}: upstream {path} is invalid and replaced by mod.json ({message})"
+                )
+            continue
+        text = f"{source}: {path or '<root>'}: {message}"
+        if severity("bad_manifest_or_value", strict) == "fail":
+            raise ValueError(text)
+        if warnings_out is not None:
+            warnings_out.append(text)
+
+
 def _load_remote_manifest(
     http: HttpClient,
     url: str,
     source_label: str,
     *,
     strict: bool,
+    registration: Optional[dict[str, Any]] = None,
+    override_mode: str = "fallback",
+    warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
     retry_log: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     data = json.loads(http.get_text(url, retry_log=retry_log))
@@ -1106,10 +1184,15 @@ def _load_remote_manifest(
         raise ValueError(f"{source_label}: manifest must be a JSON object")
     if data.get("schema_version") != 1:
         raise ValueError(f"{source_label}: unsupported schema_version")
-    if strict:
-        errs = validate_with_schema(data, "levimod.schema.json", source_label, require_jsonschema=False)
-        if errs:
-            raise ValueError(errs[0])
+    _check_manifest_schema(
+        data,
+        registration or {},
+        override_mode,
+        source_label,
+        strict=strict,
+        warnings_out=warnings_out,
+        notes_out=notes_out,
+    )
     return data
 
 
@@ -1186,6 +1269,7 @@ def load_github_mod(
         raise ValueError(f"{source}: manifest_mode must be tag_then_fallback, branch_only, or mod_json_only")
 
     override_mode, _ = extract_registration_overrides(registration)
+
     fallback_refs = _collect_fallback_refs(registration)
     if manifest_mode == "branch_only" and not fallback_refs:
         fallback_refs = ["main", "master"]
@@ -1254,7 +1338,17 @@ def load_github_mod(
             m_url = raw_url(effective_repository, ref, metadata_path)
             m_src = f"{effective_repository}@{ref}/{metadata_path}"
             try:
-                shared_manifest = _load_remote_manifest(http, m_url, m_src, strict=strict, retry_log=notes_out)
+                shared_manifest = _load_remote_manifest(
+                    http,
+                    m_url,
+                    m_src,
+                    strict=strict,
+                    registration=registration,
+                    override_mode=override_mode,
+                    warnings_out=warnings_out,
+                    notes_out=notes_out,
+                    retry_log=notes_out,
+                )
                 shared_ref = ref
                 shared_source = m_src
                 break
@@ -1308,7 +1402,15 @@ def load_github_mod(
             manifest_source = f"{effective_repository}@{tag}/{metadata_path}"
             try:
                 manifest = _load_remote_manifest(
-                    http, raw_url(effective_repository, tag, metadata_path), manifest_source, strict=strict, retry_log=notes_out
+                    http,
+                    raw_url(effective_repository, tag, metadata_path),
+                    manifest_source,
+                    strict=strict,
+                    registration=registration,
+                    override_mode=override_mode,
+                    warnings_out=warnings_out,
+                    notes_out=notes_out,
+                    retry_log=notes_out,
                 )
             except ResourceNotFound:
                 if idx == 0 and fallback_refs:
@@ -1316,7 +1418,15 @@ def load_github_mod(
                         fb_src = f"{effective_repository}@{ref}/{metadata_path}"
                         try:
                             manifest = _load_remote_manifest(
-                                http, raw_url(effective_repository, ref, metadata_path), fb_src, strict=strict, retry_log=notes_out
+                                http,
+                                raw_url(effective_repository, ref, metadata_path),
+                                fb_src,
+                                strict=strict,
+                                registration=registration,
+                                override_mode=override_mode,
+                                warnings_out=warnings_out,
+                                notes_out=notes_out,
+                                retry_log=notes_out,
                             )
                             manifest_ref = ref
                             manifest_source = fb_src
@@ -1503,6 +1613,7 @@ def load_url_mod(
     notes_out: list[str],
 ) -> dict[str, Any]:
     metadata_url = require_https(require_text(registration, "metadata_url", source), "metadata_url", source)
+    override_mode, _ = extract_registration_overrides(registration)
     max_releases = registration.get("max_releases", 20)
     if isinstance(max_releases, bool) or not isinstance(max_releases, int) or not 1 <= max_releases <= 100:
         raise ValueError(f"{source}: max_releases must be between 1 and 100")
@@ -1512,7 +1623,17 @@ def load_url_mod(
         raise ValueError(f"{source}: metadata_urls must be a list of up to 100 HTTPS URLs")
     history = list(dict.fromkeys(require_https(u, "metadata_urls", source) for u in history))
 
-    manifest = _load_remote_manifest(http, metadata_url, metadata_url, strict=strict, retry_log=notes_out)
+    manifest = _load_remote_manifest(
+        http,
+        metadata_url,
+        metadata_url,
+        strict=strict,
+        registration=registration,
+        override_mode=override_mode,
+        warnings_out=warnings_out,
+        notes_out=notes_out,
+        retry_log=notes_out,
+    )
     catalog_mod = build_mod_info_from_sources(
         registration,
         manifest,
@@ -1540,7 +1661,17 @@ def load_url_mod(
     hist_urls = [u for u in history if u != metadata_url][: max(0, max_releases - len(releases))]
     if hist_urls:
         def _fetch_hist(u: str):
-            m = _load_remote_manifest(http, u, u, strict=strict, retry_log=notes_out)
+            m = _load_remote_manifest(
+                http,
+                u,
+                u,
+                strict=strict,
+                registration=registration,
+                override_mode=override_mode,
+                warnings_out=warnings_out,
+                notes_out=notes_out,
+                retry_log=notes_out,
+            )
             return u, _release_from_url_manifest(
                 m, u, prev_sha_map, http=http, strict=strict, warnings_out=warnings_out, notes_out=notes_out
             )
