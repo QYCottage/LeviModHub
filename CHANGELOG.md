@@ -18,6 +18,18 @@ because every new field is optional and every old field keeps its meaning.
 - **Major** — a reader must be updated before it can read the file. This is
   exactly what a `schema_version` change would mean, so the two move together.
 
+### Where the dates come from
+
+LeviModHub does not tag its own catalog releases, so the dates below are the
+commit that changed the shape `build_catalog.py` emits, cross-checked against the
+launcher release that first read it. They are accurate to the day, not to a
+release tag.
+
+Two gaps are recorded rather than papered over: the 2.x line grew for about three
+months without a version of its own, and the fields that arrived during that
+stretch are listed in 2.1.0 under "added earlier, recorded here for the first
+time" instead of being back-dated into 2.0.0.
+
 ## [Unreleased]
 
 Nothing yet.
@@ -43,6 +55,12 @@ ignores the new fields and continues to work.
   from the file name (`libFoo-arm64-v8a.so` → `arm64-v8a`).
 - `.mcmod` is accepted as a direct asset extension alongside `.levipack`, `.zip`
   and `.so`.
+
+**Added earlier in the 2.x line, recorded here for the first time** — these
+predate this release but were never given a version of their own:
+
+- Per mod: `summary` and `legacy_names`.
+- Per release: `changelog` and `source_url`.
 
 **Alongside it, in `dist/`**
 
@@ -106,21 +124,47 @@ Not part of the format, but they change what a build reports.
 
 Nothing. Every 2.0.0 field is still emitted, with the same meaning.
 
-## [2.0.0] - 2025-01-01
+## [2.0.0] - 2026-09-13
 
-The `schema_version: 2` catalog LeviModHub has published since its first release.
-Recorded here so 2.1.0 has something to be compared against.
+`schema_version: 2`, introduced by `3df3acf` ("implement automatic mod catalog
+update", 2026-09-12 23:15 UTC) and read by LeviLauncher v1.5.23, which shipped
+about two hours later.
 
 ### Added
 
-- Top level: `schema_version`, `mods`.
-- Per mod: `id`, `name`, `author`, `description`, `summary`, `homepage_url`,
-  `tags`, `icon_url`, `releases`, `legacy_names`.
-- Per release: `version`, `minecraft_versions`, `download_type`, `assets`,
-  `download_url` (for `browser` and `ad` releases), `published_at`, `changelog`,
-  `source_url`.
-- Per asset: `name`, `label`, `download_url`, `size`, `sha256`.
+- Per release: `assets[]`, so one release can carry several files with a label,
+  size and digest instead of a single `download_url`.
+- Per asset: `name`, `download_url`, and later in the 2.x line `label`, `size`
+  and `sha256`.
+- Upstream manifests: a mod can point at its own `levimod.json` instead of
+  listing releases here.
+- `download_url` is kept alongside `assets[]` for `browser` and `ad` releases,
+  which have no file for the hub to describe.
+
+### Changed
+
+- `schema_version` goes from `1` to `2`. A schema 1 reader cannot read this and
+  must be updated, which is why the integer moved.
+
+## [1.0.0] - 2026-09-11
+
+The first catalog, from the `initial` commit (2026-09-11 00:05 UTC) and read by
+LeviLauncher v1.5.22, released that morning.
+
+### Added
+
+- Top level: `schema_version` (`1`), `mods`.
+- Per mod: `id`, `name`, `author`, `description`, `icon_url`, `homepage_url`,
+  `tags`, `releases`.
+- Per release: `version`, `minecraft_versions`, `download_type`, `download_url`,
+  `published_at`.
+
+A release described exactly one file, and there was no digest: the launcher
+downloaded whatever `download_url` returned. That legacy shape is still accepted
+by current readers, which synthesise an asset from a bare `download_url` when
+`assets[]` is absent.
 
 [Unreleased]: https://github.com/QYCottage/LeviModHub/compare/catalog-2.1.0...HEAD
-[2.1.0]: https://github.com/QYCottage/LeviModHub/releases/tag/catalog-2.1.0
-[2.0.0]: https://github.com/QYCottage/LeviModHub/releases/tag/catalog-2.0.0
+[2.1.0]: https://github.com/QYCottage/LeviModHub/commits/main
+[2.0.0]: https://github.com/QYCottage/LeviModHub/commit/3df3acf54282131d6766404a765b3b943cb2e41b
+[1.0.0]: https://github.com/QYCottage/LeviModHub/commit/408b1ef442023f813efdd7b550c9131adbca104e
