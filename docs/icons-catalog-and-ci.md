@@ -26,7 +26,7 @@ Icons are normalised to what Android clients decode natively (`BitmapFactory`, A
 Sidecar artifacts in `dist/`:
 - `meta.json` — `mod_count`, `sha256` (semantic `mods` digest), `changed`, `size_bytes`.
 - `verified.json` — URL verification timestamps for the link sweep.
-- `icons/<id>.<ext>` — hub-hosted normalized (or preserved) icons.
+- `icons/<sha256-prefix>.<ext>` — hub-hosted normalized (or preserved) icons, named by content. Two mods with the same icon share one file and one `icon_url` instead of the bytes being stored and served twice.
 
 ## 3. Workflows & local checks
 

@@ -312,12 +312,17 @@ class CatalogBuilderTests(unittest.TestCase):
             )
             self.assertEqual(rep.status, "ok", rep.errors)
             self.assertIsNotNone(hashes)
-            self.assertEqual(mod["icon_url"], "https://me.github.io/LeviModHub/icons/testmod.webp")
+            # Named by content hash so identical icons share one file.
+            self.assertRegex(
+                mod["icon_url"],
+                r"^https://me\.github\.io/LeviModHub/icons/[0-9a-f]{16}\.webp$",
+            )
             self.assertEqual(len(mod["icon_sha256"]), 64)
             self.assertEqual(mod["readme_url"], "https://github.com/dev/testmod#readme")
             self.assertEqual(mod["releases"][0]["changelog_url"], "https://github.com/dev/testmod/releases/tag/v1.2.0")
             self.assertEqual(mod["releases"][0]["assets"][0]["abi"], "arm64-v8a")
-            self.assertTrue((out_dir / "icons" / "testmod.webp").is_file())
+            icon_file = mod["icon_url"].rsplit("/", 1)[-1]
+            self.assertTrue((out_dir / "icons" / icon_file).is_file())
 
     def test_transient_freezes_while_404_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1361,6 +1366,44 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertEqual(target.read_text(encoding="utf-8"), "new")
             self.assertEqual([p.name for p in Path(tmp).iterdir()], ["catalog.json"])
 
+    def test_identical_icons_are_stored_once(self):
+        """Two mods with the same icon bytes share one file and one URL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "dist"
+            staging = Path(tmp) / "staging"
+            png = self._ttf_fixture_png() if hasattr(self, "_ttf_fixture_png") else None
+            import base64
+            # a 1x1 PNG, identical for both mods
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+            )
+            urls = []
+            for mid in ("iconone", "icontwo"):
+                d = Path(tmp) / mid
+                d.mkdir()
+                (d / "icon.png").write_bytes(png)
+                mod_json = d / "mod.json"
+                mod_json.write_text(json.dumps({
+                    "id": mid, "name": mid, "author": "Dev", "description": "Same icon.",
+                    "shared_icon_ok": True,
+                    "releases": [{"version": "1.0.0", "minecraft_versions": ["1.26.45.1"],
+                                  "download_type": "browser", "download_url": "https://example.com/x",
+                                  "published_at": "2026-10-01T00:00:00Z"}],
+                }) + "\n")
+                mod, rep, _ = build_catalog.process_single_mod(
+                    mod_json, {}, FakeHttpClient(),
+                    hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                    hub_pages_base="https://me.github.io/LeviModHub",
+                    strict=False, reuse_immutable=True, validate_icons=True,
+                    normalize_icons=True, icons_staging_dir=staging,
+                    run_clamav=False, require_clamav=False, require_pillow=True,
+                )
+                self.assertIsNotNone(mod, rep.errors)
+                urls.append(mod["icon_url"])
+
+            self.assertEqual(urls[0], urls[1], "both mods should point at one URL")
+            self.assertEqual(len(list(staging.iterdir())), 1, "only one file should be staged")
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"
@@ -1680,8 +1723,12 @@ class CatalogBuilderTests(unittest.TestCase):
                 require_pillow=True,
             )
             self.assertEqual(rep.status, "ok", rep.errors)
-            self.assertEqual(mod["icon_url"], "https://me.github.io/LeviModHub/icons/pixelmod.png")
-            self.assertEqual((staging / "pixelmod.png").read_bytes(), orig_png)
+            self.assertRegex(
+                mod["icon_url"],
+                r"^https://me\.github\.io/LeviModHub/icons/[0-9a-f]{16}\.png$",
+            )
+            icon_file = mod["icon_url"].rsplit("/", 1)[-1]
+            self.assertEqual((staging / icon_file).read_bytes(), orig_png)
 
 
 if __name__ == "__main__":

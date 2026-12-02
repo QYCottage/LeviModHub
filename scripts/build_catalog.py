@@ -2367,8 +2367,12 @@ def _process_mod_icon(
             if fallback_note:
                 report.notes.append(fallback_note)
             icons_staging_dir.mkdir(parents=True, exist_ok=True)
-            icon_filename = f"{mod['id']}.{norm.ext}"
-            (icons_staging_dir / icon_filename).write_bytes(norm.data)
+            # Named by content, so two mods with the same icon share one file and
+            # one URL instead of the same bytes being stored and served twice.
+            icon_filename = f"{norm.sha256[:16]}.{norm.ext}"
+            icon_path = icons_staging_dir / icon_filename
+            if not icon_path.exists():
+                icon_path.write_bytes(norm.data)
             mod["icon_url"] = f"{hub_pages_base}/icons/{icon_filename}"
             mod["icon_sha256"] = norm.sha256
             prev_same = isinstance(previous_mod, dict) and previous_mod.get("icon_sha256") == norm.sha256

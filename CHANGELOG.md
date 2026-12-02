@@ -89,7 +89,8 @@ predate this release but were never given a version of their own:
 - `changelog` is a **500-character** preview per release. `changelog_url` carries
   the full notes and is set for every release that has a release page.
 - `icon_url` points at a hub-hosted WebP rather than the upstream file, so the
-  bytes served are the bytes that were validated. PNG, WebP and JPEG are
+  bytes served are the bytes that were validated. The file is named by its
+  content hash, so mods sharing an icon share one file and one URL. PNG, WebP and JPEG are
   accepted; JPEG XL and AVIF are not, because Android cannot decode them.
 - `assets[].sha256` is a bare 64-character lowercase hex digest. A `sha256:`
   prefix from the GitHub API or a manifest is normalised away — a prefixed value
