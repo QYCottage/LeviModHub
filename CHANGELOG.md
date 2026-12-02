@@ -57,7 +57,9 @@ ignores the new fields and continues to work.
   and `.so`.
 - `mod.json` accepts `release_overrides`, keyed by catalog version, so a release
   whose own manifest is missing or wrong can be described without changing the
-  default for every other release.
+  default for every other release. An override may also name the files to take
+  from that release, which reaches an old `.so` the mod's `release_assets` rules
+  exclude.
 
 **Added earlier in the 2.x line, recorded here for the first time** — these
 predate this release but were never given a version of their own:

@@ -1276,6 +1276,65 @@ class CatalogBuilderTests(unittest.TestCase):
                     json.loads(mod_json.read_text()), mod_json
                 )
 
+    def test_override_assets_reach_a_file_the_manifest_excludes(self):
+        """A named asset bypasses release_assets for that release only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "soovr"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(json.dumps({
+                "id": "soovr",
+                "provider": "github",
+                "repository": "dev/soovr",
+                "info": {"name": "So", "author": "Dev", "description": "Native override."},
+                "release_overrides": {
+                    "1.0.0": {"minecraft_versions": ["1.26.40"], "assets": ["libSo.so"]},
+                },
+            }) + "\n")
+            releases = [{
+                "tag_name": "v1.0.0",
+                "published_at": "2026-10-01T00:00:00Z",
+                "html_url": "https://github.com/dev/soovr/releases/tag/v1.0.0",
+                "body": "old",
+                "assets": [
+                    {"name": "libSo.so", "browser_download_url":
+                     "https://github.com/dev/soovr/releases/download/v1.0.0/libSo.so",
+                     "digest": "sha256:" + "c" * 64},
+                    {"name": "So-windows-x64.zip", "browser_download_url":
+                     "https://github.com/dev/soovr/releases/download/v1.0.0/So-windows-x64.zip",
+                     "digest": "sha256:" + "d" * 64},
+                ],
+            }]
+            manifest = {
+                "schema_version": 1, "id": "soovr", "version": "1.0.0",
+                "minecraft_versions": ["1.26.60.X"],
+                "info": {"name": "So", "author": "Dev", "description": "Native override."},
+                "release_assets": {"include": ["*.levipack"]},
+            }
+            fake = FakeHttpClient(
+                json_map={"https://api.github.com/repos/dev/soovr/releases?per_page=20": releases},
+                text_map={"https://raw.githubusercontent.com/dev/soovr/v1.0.0/levimod.json":
+                          json.dumps(manifest)},
+            )
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod, rep.errors)
+            self.assertEqual(len(mod["releases"]), 1)
+            release = mod["releases"][0]
+            self.assertEqual([a["name"] for a in release["assets"]], ["libSo.so"])
+            self.assertEqual(release["minecraft_versions"], ["1.26.40"])
+
+    def test_override_assets_rejects_unsupported_extension(self):
+        with self.assertRaises(ValueError):
+            build_catalog.extract_release_overrides(
+                {"release_overrides": {"1.0.0": {"assets": ["readme.txt"]}}}, "mod.json"
+            )
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"

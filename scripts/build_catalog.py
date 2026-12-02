@@ -726,7 +726,13 @@ def local_icon_url(mod_id: str, icon_path: Path, hub_raw_base: str) -> str:
 
 _VERSION_KEY = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 
-_RELEASE_OVERRIDE_FIELDS = ("minecraft_versions", "changelog", "min_launcher_version", "prerelease")
+_RELEASE_OVERRIDE_FIELDS = (
+    "minecraft_versions",
+    "changelog",
+    "min_launcher_version",
+    "prerelease",
+    "assets",
+)
 
 
 def extract_release_overrides(registration: dict[str, Any], source: Any) -> dict[str, dict[str, Any]]:
@@ -775,6 +781,22 @@ def extract_release_overrides(registration: dict[str, Any], source: Any) -> dict
                     f"{source}: release_overrides[{key!r}].prerelease must be true or false"
                 )
             entry["prerelease"] = fields["prerelease"]
+        if "assets" in fields:
+            names = fields["assets"]
+            if not isinstance(names, list) or not names:
+                raise ValueError(
+                    f"{source}: release_overrides[{key!r}].assets must be a non-empty list of file names"
+                )
+            for name in names:
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError(
+                        f"{source}: release_overrides[{key!r}].assets must contain file names"
+                    )
+                if direct_extension(name.strip()) not in ALLOWED_DIRECT_EXTENSIONS:
+                    raise ValueError(
+                        f"{source}: release_overrides[{key!r}].assets entry {name!r} is not a supported extension"
+                    )
+            entry["assets"] = [n.strip() for n in names]
         result[key] = entry
     return result
 
@@ -1126,7 +1148,14 @@ def collect_release_assets(
     override_mode: str,
     source: Any,
     prev_sha_map: Optional[dict[str, str]] = None,
+    explicit_names: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
+    """Collect a release's usable assets.
+
+    ``explicit_names`` bypasses the include/exclude patterns for one release. It
+    exists so a maintainer can reach an old file the mod's own rules exclude
+    without widening those rules for every other release.
+    """
     include, exclude, labels, abis = normalize_asset_rules(
         manifest.get("release_assets"),
         registration.get("release_assets"),
@@ -1150,7 +1179,10 @@ def collect_release_assets(
         name = name.strip()
         if direct_extension(name) not in ALLOWED_DIRECT_EXTENSIONS:
             continue
-        if not matches_any(name, include) or matches_any(name, exclude):
+        if explicit_names is not None:
+            if name not in explicit_names:
+                continue
+        elif not matches_any(name, include) or matches_any(name, exclude):
             continue
 
         parsed = urlparse(url)
@@ -1839,7 +1871,14 @@ def load_github_mod(
 
         _set_stage(warnings_out, notes_out, stage="assets")
         assets = collect_release_assets(
-            effective_repository, release, manifest, registration, override_mode, manifest_source, prev_sha_map
+            effective_repository,
+            release,
+            manifest,
+            registration,
+            override_mode,
+            manifest_source,
+            prev_sha_map,
+            explicit_names=override.get("assets"),
         )
         if not assets:
             warnings_out.append(f"{effective_repository} {tag} has no supported release assets; skipping release")
@@ -1873,7 +1912,9 @@ def load_github_mod(
 
         if override:
             used_overrides.add(str(manifest_version))
-            entry.update(override)
+            # "assets" selects files for this release; it is not a catalog field.
+            applied = {k: v for k, v in override.items() if k != "assets"}
+            entry.update(applied)
             _set_stage(warnings_out, notes_out, stage="compatibility")
             notes_out.append(f"{tag}: {', '.join(sorted(override))} taken from release_overrides")
 
