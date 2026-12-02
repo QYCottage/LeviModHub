@@ -2301,14 +2301,18 @@ def _process_mod_icon(
             mod["icon_url"], run_clamav=run_clamav, require_clamav=require_clamav, require_pillow=require_pillow
         )
 
-    dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else "?"
-    fmt = icon_res.detected_format or "?"
-    report.icon_summary = f"{fmt} {dims}"
+    dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else ""
+    fmt = icon_res.detected_format or ""
+    report.icon_summary = f"{fmt} {dims}".strip() or "unreadable"
     report.notes.extend(icon_res.notes)
     report.warnings.extend(icon_res.warnings)
 
     icon_strict = strict or validate_icons
     if not icon_res.ok:
+        # A rejected icon has no format or size to report, so say what happened.
+        reason = (icon_res.errors or icon_res.warnings or ["rejected"])[0]
+        reason = reason[len("Icon rejected:"):].strip() if reason.startswith("Icon rejected:") else reason
+        report.icon_summary = f"rejected — {reason}"
         if severity("icon_structural", icon_strict) == "fail":
             report.errors.extend(icon_res.errors)
             report.status = "error"
