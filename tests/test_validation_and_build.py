@@ -591,6 +591,131 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertEqual(rep_daily.status, "warn")
             self.assertNotIn("sha256", mod_daily["releases"][0]["assets"][0])
 
+    def test_github_asset_without_digest_gets_computed_sha256(self):
+        """GitHub assets can arrive without asset.digest; the builder hashes them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "nodigest"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "nodigest",
+                    "provider": "github",
+                    "repository": "dev/nodigest",
+                    "manifest_mode": "mod_json_only",
+                    "minecraft_versions": ["1.26.45.1"],
+                    "info": {
+                        "name": "NoDigest",
+                        "author": "Dev",
+                        "description": "Release assets carry no GitHub digest.",
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            releases_url = "https://api.github.com/repos/dev/nodigest/releases?per_page=20"
+            asset_url = "https://github.com/dev/nodigest/releases/download/v1.0.0/NoDigest.levipack"
+            computed = "b" * 64
+            fake_http = FakeHttpClient(
+                json_map={
+                    releases_url: [
+                        {
+                            "tag_name": "v1.0.0",
+                            "published_at": "2026-11-01T00:00:00Z",
+                            "html_url": "https://github.com/dev/nodigest/releases/tag/v1.0.0",
+                            "body": "notes",
+                            "assets": [
+                                {
+                                    "name": "NoDigest.levipack",
+                                    "browser_download_url": asset_url,
+                                    "size": 1024,
+                                }
+                            ],
+                        }
+                    ]
+                },
+                hash_map={asset_url: computed},
+            )
+
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                fake_http,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                hash_missing_digests=True,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+
+            self.assertEqual(rep.status, "ok")
+            self.assertEqual(mod["releases"][0]["assets"][0]["sha256"], computed)
+            self.assertTrue(any("computed missing sha256" in n for n in rep.notes))
+
+    def test_github_digest_not_hashed_when_check_only(self):
+        """--check-only must not download assets to hash them."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "nodigest2"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "nodigest2",
+                    "provider": "github",
+                    "repository": "dev/nodigest2",
+                    "manifest_mode": "mod_json_only",
+                    "minecraft_versions": ["1.26.45.1"],
+                    "info": {
+                        "name": "NoDigest2",
+                        "author": "Dev",
+                        "description": "No digest and hashing disabled.",
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            releases_url = "https://api.github.com/repos/dev/nodigest2/releases?per_page=20"
+            asset_url = "https://github.com/dev/nodigest2/releases/download/v1.0.0/NoDigest2.levipack"
+            fake_http = FakeHttpClient(
+                json_map={
+                    releases_url: [
+                        {
+                            "tag_name": "v1.0.0",
+                            "published_at": "2026-11-01T00:00:00Z",
+                            "html_url": "https://github.com/dev/nodigest2/releases/tag/v1.0.0",
+                            "body": "notes",
+                            "assets": [
+                                {"name": "NoDigest2.levipack", "browser_download_url": asset_url, "size": 10}
+                            ],
+                        }
+                    ]
+                },
+                hash_map={asset_url: "c" * 64},
+            )
+
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json,
+                {},
+                fake_http,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False,
+                reuse_immutable=True,
+                hash_missing_digests=False,
+                validate_icons=False,
+                normalize_icons=False,
+                run_clamav=False,
+                require_clamav=False,
+                require_pillow=False,
+            )
+
+            self.assertEqual(rep.status, "ok")
+            self.assertNotIn("sha256", mod["releases"][0]["assets"][0])
+            self.assertNotIn(asset_url, fake_http.requested_urls)
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"

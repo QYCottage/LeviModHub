@@ -69,6 +69,9 @@ PER_MOD_DEADLINE_SECONDS = 45.0
 CHANGELOG_PREVIEW_LIMIT = 280
 DESCRIPTION_LIMIT = 1000
 SWEEP_OLD_SLICE_LIMIT = 50
+# How many of a mod's newest releases may be hashed when the provider omits a digest.
+# Older entries reuse whatever _previous_sha256_by_url remembered and are never re-hashed.
+HASH_NEWEST_RELEASES = 3
 
 SeverityAction = Literal["note", "warn", "fail", "frozen", "unavailable"]
 
@@ -946,6 +949,43 @@ def collect_release_assets(
     return result
 
 
+def _fill_missing_digests(
+    http: "HttpClient",
+    assets: list[dict[str, Any]],
+    source: Any,
+    *,
+    strict: bool,
+    warnings_out: Optional[list[str]] = None,
+    notes_out: Optional[list[str]] = None,
+) -> list[dict[str, Any]]:
+    """Compute SHA-256 for assets whose provider supplied no digest.
+
+    The static and URL providers already hash the file when the manifest omits a
+    digest. GitHub assets can also arrive without ``asset.digest``, so the same
+    fallback applies here; callers bound it to the newest releases so a long
+    release history is never re-hashed.
+    """
+    for asset in assets:
+        if asset.get("sha256"):
+            continue
+        url = asset.get("download_url")
+        if not isinstance(url, str) or not url:
+            continue
+        label = asset.get("name") or url
+        try:
+            asset["sha256"] = http.compute_sha256(url, retry_log=notes_out)
+        except (RuntimeError, ValueError) as error:
+            message = f"{source}: could not compute sha256 for {label}: {error}"
+            if severity("sha256_missing", strict) == "fail":
+                raise ValueError(message) from error
+            if warnings_out is not None:
+                warnings_out.append(message)
+            continue
+        if severity("sha256_computed", strict) != "fail" and notes_out is not None:
+            notes_out.append(f"{source}: computed missing sha256 for {label}")
+    return assets
+
+
 def _has_candidate_direct_asset(release: dict[str, Any]) -> bool:
     assets = release.get("assets")
     return isinstance(assets, list) and any(
@@ -1091,6 +1131,7 @@ def load_github_mod(
     hub_raw_base: str,
     strict: bool,
     reuse_immutable: bool,
+    hash_missing_digests: bool,
     warnings_out: list[str],
     notes_out: list[str],
 ) -> tuple[dict[str, Any], bool]:
@@ -1283,6 +1324,15 @@ def load_github_mod(
         assets = collect_release_assets(
             effective_repository, release, manifest, registration, override_mode, manifest_source, prev_sha_map
         )
+        if assets and hash_missing_digests and idx < HASH_NEWEST_RELEASES:
+            assets = _fill_missing_digests(
+                http,
+                assets,
+                manifest_source,
+                strict=strict,
+                warnings_out=warnings_out,
+                notes_out=notes_out,
+            )
         if not assets:
             warnings_out.append(f"{effective_repository} {tag} has no supported release assets; skipping release")
             return None, None, manifest_ref
@@ -1756,6 +1806,7 @@ def process_single_mod(
     strict: bool,
     keep_going: bool = False,
     reuse_immutable: bool,
+    hash_missing_digests: bool = False,
     validate_icons: bool,
     normalize_icons: bool,
     output_dir: Optional[Path] = None,
@@ -1813,6 +1864,7 @@ def process_single_mod(
                 hub_raw_base=hub_raw_base,
                 strict=strict,
                 reuse_immutable=reuse_immutable,
+                hash_missing_digests=hash_missing_digests,
                 warnings_out=report.warnings,
                 notes_out=report.notes,
             )
@@ -2160,6 +2212,7 @@ def main(argv: list[str] | None = None) -> int:
                         strict=args.strict,
                         keep_going=args.keep_going,
                         reuse_immutable=not args.no_reuse,
+                        hash_missing_digests=not args.check_only,
                         validate_icons=args.validate_icons,
                         normalize_icons=args.normalize_icons and not args.check_only,
                         icons_staging_dir=staging_icons_dir,
