@@ -724,6 +724,61 @@ def local_icon_url(mod_id: str, icon_path: Path, hub_raw_base: str) -> str:
     return f"{hub_raw_base}/mods/{mod_id}/{icon_path.name}"
 
 
+_VERSION_KEY = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
+
+_RELEASE_OVERRIDE_FIELDS = ("minecraft_versions", "changelog", "min_launcher_version", "prerelease")
+
+
+def extract_release_overrides(registration: dict[str, Any], source: Any) -> dict[str, dict[str, Any]]:
+    """Per-release field overrides keyed by the version that appears in the catalog.
+
+    Some tags were cut before the mod had a levimod.json, or declare compatibility
+    that exists only in the release notes. A maintainer can state it here rather
+    than have the hub apply the current branch's list to a two-year-old build.
+    """
+    raw = registration.get("release_overrides")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{source}: release_overrides must be an object keyed by version")
+
+    result: dict[str, dict[str, Any]] = {}
+    for version, fields in raw.items():
+        key = str(version).strip()
+        if not _VERSION_KEY.fullmatch(key):
+            raise ValueError(f"{source}: release_overrides key {version!r} is not a version")
+        if not isinstance(fields, dict) or not fields:
+            raise ValueError(f"{source}: release_overrides[{key!r}] must be a non-empty object")
+        unknown = sorted(set(fields) - set(_RELEASE_OVERRIDE_FIELDS))
+        if unknown:
+            raise ValueError(
+                f"{source}: release_overrides[{key!r}] has unsupported field(s) {unknown}"
+            )
+
+        entry: dict[str, Any] = {}
+        if "minecraft_versions" in fields:
+            entry["minecraft_versions"] = normalize_minecraft_versions(
+                fields["minecraft_versions"], f"{source} release_overrides[{key!r}]"
+            )
+        if "changelog" in fields:
+            entry["changelog"] = normalize_changelog(fields["changelog"], source)
+        if "min_launcher_version" in fields:
+            value = fields["min_launcher_version"]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{source}: release_overrides[{key!r}].min_launcher_version must be text"
+                )
+            entry["min_launcher_version"] = value.strip()[:64]
+        if "prerelease" in fields:
+            if not isinstance(fields["prerelease"], bool):
+                raise ValueError(
+                    f"{source}: release_overrides[{key!r}].prerelease must be true or false"
+                )
+            entry["prerelease"] = fields["prerelease"]
+        result[key] = entry
+    return result
+
+
 def extract_registration_overrides(registration: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     mode = registration.get("override_mode", "fallback")
     if mode not in ("fallback", "override"):
@@ -1527,6 +1582,8 @@ def load_github_mod(
         raise ValueError(f"{source}: manifest_mode must be tag_then_fallback, branch_only, or mod_json_only")
 
     override_mode, _ = extract_registration_overrides(registration)
+    release_overrides = extract_release_overrides(registration, source)
+    used_overrides: set[str] = set()
 
     fallback_refs = _collect_fallback_refs(registration)
     if manifest_mode == "branch_only" and not fallback_refs:
@@ -1741,17 +1798,31 @@ def load_github_mod(
                         except ResourceNotFound:
                             continue
                 if manifest is None:
-                    warnings_out.append(f"{effective_repository} {tag} has no {metadata_path}; skipping release")
-                    return None, None, manifest_ref
+                    if (release_overrides.get(expected_version) or {}).get("minecraft_versions"):
+                        manifest = {}
+                        _set_stage(warnings_out, notes_out, stage="manifest")
+                        notes_out.append(
+                            f"{effective_repository} {tag} has no {metadata_path}; "
+                            f"described by release_overrides[{expected_version!r}]"
+                        )
+                    else:
+                        warnings_out.append(
+                            f"{effective_repository} {tag} has no {metadata_path}; skipping release"
+                        )
+                        return None, None, manifest_ref
 
-            manifest_version = require_text(manifest, "version", manifest_source, max_len=64)
-            if manifest_version != expected_version:
-                warnings_out.append(
-                    f"{manifest_source}: version {manifest_version} does not match tag {tag}; skipping release"
-                )
-                return None, None, manifest_ref
+            if manifest:
+                manifest_version = require_text(manifest, "version", manifest_source, max_len=64)
+                if manifest_version != expected_version:
+                    warnings_out.append(
+                        f"{manifest_source}: version {manifest_version} does not match tag {tag}; skipping release"
+                    )
+                    return None, None, manifest_ref
+            else:
+                manifest_version = expected_version
 
         _set_stage(warnings_out, notes_out, stage="compatibility")
+        override = release_overrides.get(str(manifest_version)) or {}
         mc_raw = manifest.get("minecraft_versions")
         if mc_raw is None or (override_mode == "override" and registration.get("minecraft_versions")):
             if mc_raw is not None and mc_raw != registration.get("minecraft_versions"):
@@ -1759,7 +1830,12 @@ def load_github_mod(
             mc_raw = registration.get("minecraft_versions", mc_raw)
         elif not mc_raw:
             mc_raw = registration.get("minecraft_versions")
-        minecraft_versions = normalize_minecraft_versions(mc_raw, manifest_source)
+        if "minecraft_versions" in override:
+            # The maintainer asserted this release's compatibility; it wins over
+            # both the manifest and the mod-level default.
+            minecraft_versions = list(override["minecraft_versions"])
+        else:
+            minecraft_versions = normalize_minecraft_versions(mc_raw, manifest_source)
 
         _set_stage(warnings_out, notes_out, stage="assets")
         assets = collect_release_assets(
@@ -1794,6 +1870,12 @@ def load_github_mod(
             entry["prerelease"] = release["prerelease"]
         if isinstance(manifest.get("min_launcher_version"), str) and manifest["min_launcher_version"].strip():
             entry["min_launcher_version"] = manifest["min_launcher_version"].strip()[:64]
+
+        if override:
+            used_overrides.add(str(manifest_version))
+            entry.update(override)
+            _set_stage(warnings_out, notes_out, stage="compatibility")
+            notes_out.append(f"{tag}: {', '.join(sorted(override))} taken from release_overrides")
 
         return entry, (manifest, manifest_source, manifest_ref), manifest_ref
 
@@ -1870,6 +1952,13 @@ def load_github_mod(
     if carried and notes_out is not None:
         _set_stage(warnings_out, notes_out, stage="cache")
         notes_out.append(f"carried {carried} unchanged release(s) forward from the previous catalog")
+
+    if release_overrides:
+        unused = sorted(set(release_overrides) - used_overrides)
+        if unused:
+            warnings_out.append(
+                f"{source}: release_overrides entries matched no release: {', '.join(unused)}"
+            )
 
     if catalog_mod is None or not catalog_releases:
         raise ValueError(f"{source}: no valid GitHub releases were discovered")

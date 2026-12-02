@@ -214,6 +214,22 @@
     "overrides": { "$ref": "#/$defs/infoBlock" },
     "release_assets": { "$ref": "#/$defs/releaseAssets" },
     "minecraft_versions": { "$ref": "#/$defs/mcVersions" },
+    "release_overrides": {
+      "description": "Per-release field overrides keyed by catalog version, for tags whose own metadata is missing or wrong.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "minecraft_versions": { "$ref": "#/$defs/mcVersions" },
+          "changelog": { "type": "string", "maxLength": 16000 },
+          "min_launcher_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "prerelease": { "type": "boolean" }
+        }
+      }
+    },
     "maintainers": {
       "type": "array",
       "items": {

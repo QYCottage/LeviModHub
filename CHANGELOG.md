@@ -55,6 +55,9 @@ ignores the new fields and continues to work.
   from the file name (`libFoo-arm64-v8a.so` → `arm64-v8a`).
 - `.mcmod` is accepted as a direct asset extension alongside `.levipack`, `.zip`
   and `.so`.
+- `mod.json` accepts `release_overrides`, keyed by catalog version, so a release
+  whose own manifest is missing or wrong can be described without changing the
+  default for every other release.
 
 **Added earlier in the 2.x line, recorded here for the first time** — these
 predate this release but were never given a version of their own:

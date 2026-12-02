@@ -16,6 +16,7 @@ Only `id` is required for every provider; each provider section below lists just
 | `info` / `overrides` | object | No | Hub-level metadata overrides/fallbacks (`name`, `author`, `summary`, `description`, `homepage_url`, `icon_url`, `icon`, `tags`, `license`, `screenshots`, `links`, `dependencies`, `min_launcher_version`). |
 | `release_assets` | object | No | Override or default asset rules (`include`, `exclude`, `labels`, `abis`). |
 | `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
+| `release_overrides` | object | No | Per-release overrides keyed by catalog version. See [Overriding a single release](#overriding-a-single-release). |
 | `shared_icon_ok` | boolean | No | Set `true` when multiple mods intentionally share author branding to suppress duplicate-icon warnings. |
 | `icon_normalize` | string | No | `"webp-lossless"` (default), `"webp-lossy"`, or `"preserve"` (keeps original bytes; enforces ≤1024 px and ≤1 MiB). |
 | `deprecated` | boolean | No | Marks the mod as deprecated in `catalog.json`. |
@@ -111,7 +112,42 @@ Only `id` is required for every provider; each provider section below lists just
 }
 ```
 
-## 4. `provider: "static"` fields
+## 4. Overriding a single release
+
+Some tags were cut before the mod had a `levimod.json`, or declare compatibility
+that exists only in the release notes. `release_overrides` states it once, by
+version, without changing the default for everything else:
+
+```json
+{
+  "id": "anarchyarray",
+  "provider": "github",
+  "repository": "TANGY009/AnarchyArray",
+  "manifest_mode": "branch_only",
+  "override_mode": "override",
+  "release_assets": { "include": ["*.levipack", "*.so"] },
+  "release_overrides": {
+    "1.0.4": { "minecraft_versions": ["1.26.40", "1.26.45"] },
+    "1.0.3": { "minecraft_versions": ["1.26.40", "1.26.45"] }
+  }
+}
+```
+
+- Keys are the **catalog version** — the tag with `tag_prefix` removed, not the tag itself.
+- A release with an override takes those fields; every other release keeps the
+  manifest or mod-level default.
+- `minecraft_versions` in an override also makes a tag usable when its own
+  `levimod.json` is missing, provided `info` comes from somewhere (`branch_only`,
+  or an `info` block here).
+- Supported fields: `minecraft_versions`, `changelog`, `min_launcher_version`,
+  `prerelease`.
+- A key that matches no release produces a warning, so a typo does not sit silent.
+
+Reaching an old release whose files the manifest's `release_assets` excludes
+needs that rule widened too — `override_mode: "override"` with an `include` list
+that covers them, as above.
+
+## 5. `provider: "static"` fields
 
 Used when `provider` is omitted or `"static"`. Requires `name`, `author`, `description`, and a non-empty `releases` array.
 

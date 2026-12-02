@@ -48,6 +48,11 @@ manifest. Two ways out:
   default branch and takes versions from tags, so the per-tag copy stops
   mattering. This is the right choice for a repository that has already shipped
   tags with stale manifests, and it is what several mods here use.
+- **For tags already out with no manifest at all**, `branch_only` applies the
+  current compatibility list to every one of them. If that is wrong — an old
+  `.so` built for an older Minecraft — say so per release with
+  [`release_overrides`](mod-json.md#4-overriding-a-single-release) rather than
+  letting the default over-claim.
 
 ## Keep the tag prefix consistent
 

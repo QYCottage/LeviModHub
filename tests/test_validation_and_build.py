@@ -1156,6 +1156,126 @@ class CatalogBuilderTests(unittest.TestCase):
         self.assertIn("at least that old", note)
         self.assertIn("unavailable", build_catalog._describe_previous_catalog(None))
 
+    def _override_fixture(self, tmp, *, tag_manifest=True):
+        mod_dir = Path(tmp) / "ovr"
+        mod_dir.mkdir(exist_ok=True)
+        mod_json = mod_dir / "mod.json"
+        mod_json.write_text(
+            json.dumps({
+                "id": "ovr",
+                "provider": "github",
+                "repository": "dev/ovr",
+                "manifest_mode": "tag_then_fallback",
+                "info": {
+                    "name": "Ovr",
+                    "author": "Dev",
+                    "description": "Override test.",
+                },
+                "release_overrides": {
+                    "1.0.0": {"minecraft_versions": ["1.26.40", "1.26.45"], "changelog": "Old build."},
+                    "1.1.0": {"minecraft_versions": ["1.26.50.2"]},
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        releases_url = "https://api.github.com/repos/dev/ovr/releases?per_page=20"
+        rels = [
+            {
+                "tag_name": "v1.1.0",
+                "published_at": "2026-11-01T00:00:00Z",
+                "html_url": "https://github.com/dev/ovr/releases/tag/v1.1.0",
+                "body": "new",
+                "assets": [{"name": "ovr.levipack", "browser_download_url":
+                            "https://github.com/dev/ovr/releases/download/v1.1.0/ovr.levipack",
+                            "digest": "sha256:" + "a" * 64}],
+            },
+            {
+                "tag_name": "v1.0.0",
+                "published_at": "2026-10-01T00:00:00Z",
+                "html_url": "https://github.com/dev/ovr/releases/tag/v1.0.0",
+                "body": "old",
+                "assets": [{"name": "ovr.levipack", "browser_download_url":
+                            "https://github.com/dev/ovr/releases/download/v1.0.0/ovr.levipack",
+                            "digest": "sha256:" + "b" * 64}],
+            },
+        ]
+        text_map = {}
+        if tag_manifest:
+            for tag, version in (("v1.1.0", "1.1.0"), ("v1.0.0", "1.0.0")):
+                text_map[f"https://raw.githubusercontent.com/dev/ovr/{tag}/levimod.json"] = json.dumps({
+                    "schema_version": 1, "id": "ovr", "version": version,
+                    "minecraft_versions": ["1.26.60.X"],
+                    "info": {"name": "Ovr", "author": "Dev", "description": "Override test."},
+                })
+        return mod_json, FakeHttpClient(json_map={releases_url: rels}, text_map=text_map)
+
+    def test_release_overrides_replace_compatibility_per_version(self):
+        """A maintainer can state an old tag's compatibility without changing the default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake = self._override_fixture(tmp)
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod, rep.errors)
+            by_version = {r["version"]: r for r in mod["releases"]}
+            self.assertEqual(by_version["1.0.0"]["minecraft_versions"], ["1.26.40", "1.26.45"])
+            self.assertEqual(by_version["1.0.0"]["changelog"], "Old build.")
+            self.assertEqual(by_version["1.1.0"]["minecraft_versions"], ["1.26.50.2"])
+
+    def test_release_overrides_rescue_a_tag_with_no_manifest(self):
+        """An override makes a tag describable when its own levimod.json is gone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake = self._override_fixture(tmp, tag_manifest=False)
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod, rep.errors)
+            self.assertEqual(len(mod["releases"]), 2)
+            by_version = {r["version"]: r for r in mod["releases"]}
+            self.assertEqual(by_version["1.0.0"]["minecraft_versions"], ["1.26.40", "1.26.45"])
+            self.assertTrue(
+                any("described by release_overrides" in n for n in rep.notes)
+            )
+
+    def test_unmatched_release_override_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake = self._override_fixture(tmp)
+            data = json.loads(mod_json.read_text())
+            data["release_overrides"]["9.9.9"] = {"minecraft_versions": ["1.26.45.1"]}
+            mod_json.write_text(json.dumps(data) + "\n")
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertTrue(any("matched no release" in w for w in rep.warnings))
+
+    def test_release_overrides_reject_unknown_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "badovr"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(json.dumps({
+                "id": "badovr",
+                "provider": "github",
+                "repository": "dev/badovr",
+                "release_overrides": {"1.0.0": {"minecraft_versions": ["1.26.45.1"], "colour": "red"}},
+            }) + "\n")
+            with self.assertRaises(ValueError):
+                build_catalog.extract_release_overrides(
+                    json.loads(mod_json.read_text()), mod_json
+                )
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"
