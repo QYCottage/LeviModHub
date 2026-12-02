@@ -44,17 +44,17 @@ The bot fetches actual Discord attachments with refreshed signed URLs and mirror
 
 ## Launcher fields
 
-The existing catalog schema remains version 2. New fields are additive:
+The catalog schema is version 2. The fields below are additive:
 
-- `mods[].summary`: a short card preview; derived from Description for older registrations.
+- `mods[].summary`: a short card preview; derived from `description` when absent.
 - `mods[].description`: the full explanation.
 - `mods[].releases[].changelog`: release-specific notes.
 - `mods[].releases[].source_url`: an optional release or Discord-post link.
-- `mods[].legacy_names`: prior published names retained for migration of older launcher installations. New installations use a recorded catalog ID, so changing a display name does not change the installed identity.
+- `mods[].legacy_names`: prior published names, retained so an installation made under an older name still resolves to the same mod. Installed identity is the catalog ID, so changing a display name does not change it.
 
 URL registrations may include `metadata_urls`, newest first, containing up to `max_releases` immutable metadata snapshots. `metadata_url` identifies the current mod details. The builder reads this history and combines it with previously published releases without duplicating versions, so rapid releases do not depend on deployment timing. Historical metadata failures are logged while the current valid release remains publishable.
 
-GitHub manifests use `info.summary`, `info.description` and top-level `changelog`. If a GitHub manifest omits Changelog, its GitHub release notes are used. Static registrations may include Summary and a Changelog on each release. Existing descriptions and download behavior remain compatible with older launchers.
+GitHub manifests use `info.summary`, `info.description` and top-level `changelog`. If a GitHub manifest omits `changelog`, its GitHub release notes are used. Static registrations may set `summary` and a `changelog` on each release. A reader that predates these fields ignores them.
 
 ## Offline recovery
 

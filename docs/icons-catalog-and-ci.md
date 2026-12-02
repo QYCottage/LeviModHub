@@ -2,7 +2,7 @@
 
 ## 1. Icon pipeline & normalization
 
-LeviLauncher draws icons with **Glide 5** on Android (`minSdkVersion 28`):
+Icons are normalised to what Android clients decode natively (`BitmapFactory`, API 21+; Glide 5 in the reference launcher on `minSdkVersion 28`):
 
 - **Allowed formats**: **static PNG, WebP, and JPEG** (local `mods/<id>/icon.<ext>`, `icon_url`, or `info.icon`).
 - **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, animated GIF/WebP).
@@ -10,12 +10,12 @@ LeviLauncher draws icons with **Glide 5** on Android (`minSdkVersion 28`):
 - **Per-mod `icon_normalize` option**:
   - `"webp-lossless"` *(default)*: strips metadata, resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks `≤ 256 KiB` output cap.
   - `"webp-lossy"`: saves lossy WebP (`quality=90, method=6`) under `≤ 256 KiB`.
-  - `"preserve"`: keeps original validated bytes (useful for pixel art); still enforces structural checks plus `≤ 1024×1024` and `≤ 1 MiB`.
-- **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes. `--clamav` stays opt-in locally (not run in CI).
+  - `"preserve"`: keeps original validated bytes (useful for pixel art); also enforces structural checks plus `≤ 1024×1024` and `≤ 1 MiB`.
+- **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes. `--clamav` is a local opt-in and does not run in CI.
 
 ## 2. `catalog.json` & generated artifacts (`dist/`)
 
-`catalog.json` keeps `schema_version: 2` and all legacy fields intact (minified JSON), adding optional fields safely:
+`catalog.json` is minified JSON with `schema_version: 2`. Every field below is optional; a reader that ignores unknown keys works unchanged.
 
 - **Top-level**: `generated_at`.
 - **Per mod**: `latest_version`, `updated_at`, `readme_url`, `icon_sha256`, `license`, `screenshots`, `dependencies`, `min_launcher_version`, `deprecated`, `deprecation_reason`, `replaced_by` (`description` capped at `1000` chars).

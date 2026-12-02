@@ -1,8 +1,8 @@
 # LeviModHub
 
-LeviModHub is the external mod catalog used by LeviLauncher on Android.
+LeviModHub publishes a mod catalog for Minecraft: Bedrock launchers. `catalog.json` is a plain HTTPS document with no client-specific format, so any launcher that reads it can offer these mods; LeviLauncher for Android is the reference consumer.
 
-Mods can still use the old manual catalog format. Mods can also use automatic updates through GitHub Releases or through a stable `levimod.json` URL.
+A mod can be registered here as a static entry, or it can publish its own manifest so that new releases are discovered automatically — from GitHub Releases, or from a stable `levimod.json` URL.
 
 Discord developers can publish releases and updates using `[LeviMod]` messages in the forum posts they created. See [Discord publishing](docs/discord-publishing.md) for ownership rules, the release format, optional update fields and attachment mirroring.
 
@@ -16,7 +16,7 @@ Discord developers can publish releases and updates using `[LeviMod]` messages i
 | [`levimod.json` reference](docs/levimod-json.md) | Upstream manifest fields, `release_assets`, inline `releases[]`, and `sha256` rules |
 | [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Allowed icon formats, normalization, additive `catalog.json` fields, artifacts, and workflows |
 
-The catalog supports `summary` for the mod card, `description` for the full explanation, and a `changelog` on each release. Add `info.summary` and top-level `changelog` to release manifests to use these fields. Existing manifests remain compatible; a card summary is derived from their description. URL registrations may retain immutable snapshots in `metadata_urls` so closely spaced updates preserve release history.
+Each mod carries `summary` for the mod card, `description` for the full explanation, and a `changelog` per release. Set `info.summary` and a top-level `changelog` in the manifest to control them; when `summary` is absent the hub derives one from `description`. URL registrations can keep immutable snapshots in `metadata_urls`, newest first, so closely spaced updates preserve release history.
 
 ## GitHub Releases
 
@@ -77,7 +77,7 @@ mods/your-mod-id/mod.json
 }
 ```
 
-After the mod is accepted, future GitHub releases are picked up automatically.
+Once the registration is merged, new GitHub releases are picked up automatically.
 
 ## Custom download links
 
@@ -162,7 +162,7 @@ When releasing a new version, only update the mod's own `levimod.json`:
 
 LeviModHub checks the metadata automatically. No new LeviModHub pull request is needed for normal updates.
 
-Previously published versions are kept from the existing catalog, up to `max_releases`.
+The hub keeps previously published versions, up to `max_releases`.
 
 ## Minecraft versions
 
@@ -199,10 +199,14 @@ Multiple versions can be listed:
 ]
 ```
 
-## Existing mods
+## Choosing a provider
 
-The old manual `mod.json` format is still supported.
+| Provider | Use when |
+| --- | --- |
+| `static` | The mod has no upstream release feed, or you want to pin exact downloads inside `mod.json`. |
+| `github` | Releases are published on GitHub, optionally with a `levimod.json` in the repository. |
+| `url` | Metadata lives at a stable HTTPS URL, wherever the files themselves are hosted. |
 
-Developers can move to either `provider: "github"` or `provider: "url"` when they are ready. See [the documentation index](#documentation) above for advanced `mod.json` overrides, `levimod.json` fields, icon rules, and CI behavior.
+See the [`mod.json` reference](docs/mod-json.md) for per-provider fields and hub-level overrides.
 
 

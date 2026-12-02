@@ -16,7 +16,7 @@ One rule applies everywhere: **daily publish warns/freezes and keeps going; PR (
 | Situation | Daily publish | PR (`--strict`) |
 | --- | --- | --- |
 | `sha256` missing on `direct` URL (reachable) | Stream, hash once, `WARN` | Hash or `ERROR` |
-| `sha256` missing on `direct` URL (unreachable) | `WARN`, still publish | `ERROR` |
+| `sha256` missing on `direct` URL (unreachable) | `WARN`, publish anyway | `ERROR` |
 | Bad manifest / value on active repo | `FROZEN` (reuse last good entry if present), else `UNAVAILABLE` | `ERROR` |
 | Repo deleted / private (`404`) | `UNAVAILABLE` (never frozen) | `ERROR` |
 | Network / timeout / `5xx` / `429` | `FROZEN` (reuse last good entry if present) | `ERROR` |

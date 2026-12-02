@@ -14,7 +14,7 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 | `published_at` | string | URL mode | ISO-8601 timestamp with timezone (e.g. `2026-10-01T00:00:00Z`). Optional for `github` mode (GitHub release timestamp is used). |
 | `changelog` | string | No | Release notes (up to `16000` chars; `catalog.json` stores a `280`-char preview + `changelog_url`). |
 | `prerelease` | boolean | No | Marks release as prerelease. |
-| `min_launcher_version` | string | No | Optional minimum LeviLauncher version gate. |
+| `min_launcher_version` | string | No | Optional minimum client version gate. |
 | `release_assets` | object | No | Asset filter and metadata rules for `github` mode. |
 | `download` | object | URL mode | Single-release download config (`type`, `url`, `sha256`, `name`, `label`, `abi`, `size`). |
 | `releases` | object[] | No | Inline release history list for `url` mode (alternative to multiple `metadata_urls` snapshots). |
@@ -54,7 +54,7 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 }
 ```
 
-- Supported direct asset extensions: `.levipack`, `.zip`, `.so`, `.mcmod`. `.apk` files are ignored (not supported by LeviLauncher).
+- Supported direct asset extensions: `.levipack`, `.zip`, `.so`, `.mcmod`. `.apk` files are ignored; the catalog has no asset type for them.
 - If `abis` is omitted for a file, the builder automatically infers `arm64-v8a`, `armeabi-v7a`, `x86_64`, or `x86` from the filename when possible.
 
 ### `branch_only` trade-offs
@@ -63,7 +63,7 @@ When `mod.json` uses `"manifest_mode": "branch_only"` (for repos whose older rel
 
 - One `levimod.json` from the target branch is reused across **all** releases.
 - `minecraft_versions` and `release_assets` rules come from today's branch rather than historical tags, so older releases share the current branch's compatibility list.
-- Each release's own GitHub release body is still used for its `changelog` preview.
+- Each release's own GitHub release body supplies its `changelog` preview.
 
 ## 4. `download` & inline `releases[]` (URL provider)
 
