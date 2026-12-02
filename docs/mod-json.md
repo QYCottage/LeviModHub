@@ -147,6 +147,13 @@ Reaching an old release whose files the manifest's `release_assets` excludes
 needs that rule widened too — `override_mode: "override"` with an `include` list
 that covers them, as above.
 
+**Widening is per mod, not per release, so it pulls in everything it matches.**
+In `branch_only` those releases then carry the shared manifest's compatibility
+list, which for an old `.so` is a claim nobody made. Give every release that the
+wider rule now admits its own override, or leave the rule alone and let the old
+releases stay out of the catalog. Widening for one release and overriding only
+that one publishes the rest with a guess.
+
 ## 5. `provider: "static"` fields
 
 Used when `provider` is omitted or `"static"`. Requires `name`, `author`, `description`, and a non-empty `releases` array.
