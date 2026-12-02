@@ -67,9 +67,13 @@ GITHUB_API = "https://api.github.com"
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_ASSET_HASH_BYTES = 256 * 1024 * 1024
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
-PER_MOD_DEADLINE_SECONDS = 45.0
+# The build runs once a day over a few dozen mods, so a mod may take its time.
+# This bounds a single mod, not the job: when it fires the remaining releases of
+# that mod are skipped and the build carries on.
+PER_MOD_DEADLINE_SECONDS = 180.0
 CHANGELOG_PREVIEW_LIMIT = 280
-DESCRIPTION_LIMIT = 1000
+# The catalog card shows a couple of lines; the full text stays in the manifest.
+DESCRIPTION_LIMIT = 320
 SWEEP_OLD_SLICE_LIMIT = 50
 # A previous catalog older than this is flagged: every frozen entry is that stale.
 FALLBACK_STALE_DAYS = 7
@@ -1487,10 +1491,11 @@ def load_github_mod(
     strict: bool,
     reuse_immutable: bool,
     digest_budget: Optional[HashBudget],
+    per_mod_deadline: float = PER_MOD_DEADLINE_SECONDS,
     warnings_out: list[str],
     notes_out: list[str],
 ) -> tuple[dict[str, Any], bool]:
-    deadline = time.monotonic() + PER_MOD_DEADLINE_SECONDS
+    deadline = time.monotonic() + per_mod_deadline
     repository = require_text(registration, "repository", source)
     if not REPO_PATTERN.fullmatch(repository):
         raise ValueError(f"{source}: repository must be owner/name")
@@ -1632,7 +1637,7 @@ def load_github_mod(
     def _process_candidate(idx: int, release: dict[str, Any], tag: str, expected_version: str):
         nonlocal used_cache
         if time.monotonic() > deadline:
-            raise TransientHttpError(f"{effective_repository}: per-mod deadline ({PER_MOD_DEADLINE_SECONDS}s) exceeded")
+            raise TransientHttpError(f"{effective_repository}: per-mod deadline ({per_mod_deadline:.0f}s) exceeded")
 
         published_at = (release.get("published_at") or release.get("created_at")).strip()
 
@@ -2366,6 +2371,7 @@ def process_single_mod(
     keep_going: bool = False,
     reuse_immutable: bool,
     digest_budget: Optional[HashBudget] = None,
+    per_mod_deadline: float = PER_MOD_DEADLINE_SECONDS,
     validate_icons: bool,
     normalize_icons: bool,
     output_dir: Optional[Path] = None,
@@ -2426,6 +2432,7 @@ def process_single_mod(
                 strict=strict,
                 reuse_immutable=reuse_immutable,
                 digest_budget=digest_budget,
+                per_mod_deadline=per_mod_deadline,
                 warnings_out=report.warnings,
                 notes_out=report.notes,
             )
@@ -2756,6 +2763,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--require-pillow", action="store_true", help="Fail if Pillow is missing during icon checks.")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent mod fetch workers.")
     parser.add_argument(
+        "--per-mod-deadline",
+        type=float,
+        default=PER_MOD_DEADLINE_SECONDS,
+        help="Seconds a single mod may spend before its remaining releases are skipped.",
+    )
+    parser.add_argument(
         "--hash-max-assets",
         type=int,
         default=HASH_MAX_ASSETS_PER_BUILD,
@@ -2831,6 +2844,7 @@ def main(argv: list[str] | None = None) -> int:
                         keep_going=args.keep_going,
                         reuse_immutable=not args.no_reuse,
                         digest_budget=digest_budget,
+                        per_mod_deadline=args.per_mod_deadline,
                         validate_icons=args.validate_icons,
                         normalize_icons=args.normalize_icons and not args.check_only,
                         icons_staging_dir=staging_icons_dir,

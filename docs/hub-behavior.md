@@ -6,7 +6,7 @@ How `scripts/build_catalog.py` discovers mods, handles errors, caches assets, an
 
 1. **Schema check** (`scripts/schema_validator.py`) validates every `mods/<id>/mod.json` offline.
 2. Disabled mods (`"enabled": false`) are `SKIPPED` and excluded.
-3. Enabled mods run concurrently (up to `4` per `api.github.com`, `8` per `raw.githubusercontent.com` / other hosts) with a **45s per-mod deadline**.
+3. Enabled mods run concurrently (up to `4` per `api.github.com`, `8` per `raw.githubusercontent.com` / other hosts) with a **180s per-mod deadline** (`--per-mod-deadline`). The deadline bounds one mod, not the job: when it fires the remaining releases of that mod are skipped and the build continues. The publish job sets no overall timeout, because a daily run over a few dozen mods has nothing to gain from one.
 4. Validated outputs write atomically into `dist/` (minified `catalog.json`, `meta.json`, `verified.json`, and `icons/`).
 
 ## 2. Reading a build report

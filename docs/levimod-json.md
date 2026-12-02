@@ -26,7 +26,7 @@ Upstream manifests are validated against [schemas/levimod.schema.json](../schema
 | --- | --- | --- | --- |
 | `name` | string | Yes | Display name (capped at `80` chars in catalog). |
 | `author` | string | Yes | Author credit (capped at `120` chars). |
-| `description` | string | Yes | Full description (capped at `1000` chars in catalog). |
+| `description` | string | Yes | Full description (capped at `320` chars in the catalog; longer text is trimmed with a warning). |
 | `summary` | string | No | Short card preview (`1`–`240` chars; auto-derived from `description` if omitted). |
 | `homepage_url` | string | No | HTTPS URL (defaults to `https://github.com/<repository>` in `github` mode). |
 | `icon` | string | No | Relative path inside repo (resolved via `raw.githubusercontent.com` or `urljoin`). |
