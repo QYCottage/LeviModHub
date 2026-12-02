@@ -71,6 +71,8 @@ PER_MOD_DEADLINE_SECONDS = 45.0
 CHANGELOG_PREVIEW_LIMIT = 280
 DESCRIPTION_LIMIT = 1000
 SWEEP_OLD_SLICE_LIMIT = 50
+# A previous catalog older than this is flagged: every frozen entry is that stale.
+FALLBACK_STALE_DAYS = 7
 # Per-build ceiling on digest backfill. Hashing is the only step that downloads
 # whole assets, so it is capped globally rather than per mod: whatever is left
 # keeps no digest this run and is picked up by the next one, because computed
@@ -415,6 +417,66 @@ class HttpClient:
             return None, str(error)
 
 
+DIAGNOSTIC_STAGES = (
+    "manifest",
+    "source",
+    "assets",
+    "digest",
+    "compatibility",
+    "cache",
+    "icon",
+    "catalog",
+    "policy",
+)
+
+
+@dataclass(frozen=True)
+class Diagnostic:
+    """One thing worth telling a maintainer, attributed to the phase that found it."""
+
+    stage: str
+    severity: str  # note | warn | error
+    message: str
+
+    def __str__(self) -> str:
+        return f"[{self.stage}] {self.message}"
+
+
+class DiagnosticList(list):
+    """A plain message list that also records each message as a staged diagnostic.
+
+    Loaders receive ``report.warnings`` / ``report.notes`` and append to them the
+    way they always have. Recording the stage here means no call site had to
+    change to gain attribution.
+    """
+
+    def __init__(self, report: "ModReport", severity: str) -> None:
+        super().__init__()
+        self._report = report
+        self._severity = severity
+        # Releases are processed concurrently inside one mod, so the current
+        # stage has to be per thread or one release's phase leaks into another's.
+        self._local = threading.local()
+
+    @property
+    def stage(self) -> Optional[str]:
+        return getattr(self._local, "stage", None)
+
+    @stage.setter
+    def stage(self, value: Optional[str]) -> None:
+        self._local.stage = value
+
+    def append(self, message: str, stage: Optional[str] = None) -> None:  # type: ignore[override]
+        super().append(message)
+        self._report.diagnostics.append(
+            Diagnostic(stage or self.stage or self._report.stage, self._severity, message)
+        )
+
+    def extend(self, messages) -> None:  # type: ignore[override]
+        for message in messages:
+            self.append(message)
+
+
 @dataclass
 class ModReport:
     mod_id: str
@@ -424,10 +486,64 @@ class ModReport:
     releases_count: int = 0
     latest_version: str = ""
     icon_summary: str = "-"
-    notes: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
-    errors: list[str] = field(default_factory=list)
     note: str = ""
+    stage: str = "policy"
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+    notes: DiagnosticList = field(init=False)
+    warnings: DiagnosticList = field(init=False)
+    errors: DiagnosticList = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.notes = DiagnosticList(self, "note")
+        self.warnings = DiagnosticList(self, "warn")
+        self.errors = DiagnosticList(self, "error")
+
+    @property
+    def outcome(self) -> str:
+        """What actually happened to this mod, in one word."""
+        return {
+            "ok": "published",
+            "cached": "published",
+            "warn": "published",
+            "frozen": "retained",
+            "skipped": "skipped",
+            "removed": "removed",
+            "unavailable": "dropped",
+            "error": "failed",
+        }.get(self.status, self.status)
+
+    def stage_block(self, stage: str):
+        """Context manager that attributes everything recorded inside it."""
+        return _StageBlock(self, stage)
+
+    def summary_counts(self) -> dict[str, int]:
+        counts = {stage: 0 for stage in DIAGNOSTIC_STAGES}
+        for diagnostic in self.diagnostics:
+            counts[diagnostic.stage] = counts.get(diagnostic.stage, 0) + 1
+        return {stage: n for stage, n in counts.items() if n}
+
+
+class _StageBlock:
+    def __init__(self, report: ModReport, stage: str) -> None:
+        self._report = report
+        self._stage = stage
+        self._previous = ""
+
+    def __enter__(self) -> ModReport:
+        self._previous = self._report.stage
+        self._report.stage = self._stage
+        return self._report
+
+    def __exit__(self, *exc: Any) -> bool:
+        self._report.stage = self._previous
+        return False
+
+
+def _set_stage(*targets: Any, stage: str) -> None:
+    """Attribute everything the given diagnostic lists record from now on."""
+    for target in targets:
+        if hasattr(target, "stage"):
+            target.stage = stage
 
 
 def _truncate_text(text: str, limit: int) -> str:
@@ -483,6 +599,23 @@ def normalize_minecraft_versions(value: Any, source: Any) -> list[str]:
             raise ValueError(f"{source}: invalid minecraft_version '{ver}'")
         result.append(ver)
     return result
+
+
+def clip_description(value: str, source: Any, warnings_out: Optional[list[str]] = None) -> str:
+    """Trim an over-long description and say so.
+
+    A long description used to be clipped without a word, and in strict mode a
+    schema violation would have failed the build outright. Neither is right: the
+    catalog needs a bounded field, and the author needs to know theirs was cut.
+    """
+    cleaned = value.strip()
+    if len(cleaned) <= DESCRIPTION_LIMIT:
+        return cleaned
+    if warnings_out is not None:
+        warnings_out.append(
+            f"{source}: description is {len(cleaned)} characters; trimmed to {DESCRIPTION_LIMIT} in the catalog"
+        )
+    return _truncate_text(cleaned, DESCRIPTION_LIMIT)
 
 
 def normalize_summary(info: dict[str, Any], source: Any) -> str:
@@ -847,7 +980,7 @@ def load_static_mod(
         "id": require_text(data, "id", source),
         "name": require_text(data, "name", source, max_len=80),
         "author": require_text(data, "author", source, max_len=120),
-        "description": require_text(data, "description", source, max_len=DESCRIPTION_LIMIT),
+        "description": clip_description(require_text(data, "description", source), source, warnings_out),
     }
     result["summary"] = normalize_summary(data, source)
 
@@ -1031,6 +1164,7 @@ def _backfill_digests(
     keeps no digest and is picked up by a later build, because the values that
     were computed are published and reused through _previous_sha256_by_url.
     """
+    _set_stage(warnings_out, notes_out, stage="digest")
     deferred = 0
     for entry in entries:
         for asset in entry.get("assets") or []:
@@ -1082,6 +1216,7 @@ def build_mod_info_from_sources(
     metadata_url: Optional[str] = None,
     hub_raw_base: str = "",
     is_url_provider: bool = False,
+    warnings_out: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     if manifest and require_text(manifest, "id", source) != registration["id"]:
         raise ValueError(f"{source}: id must be {registration['id']}")
@@ -1097,7 +1232,9 @@ def build_mod_info_from_sources(
         "id": registration["id"],
         "name": require_text(merged_info, "name", source, max_len=80),
         "author": require_text(merged_info, "author", source, max_len=120),
-        "description": require_text(merged_info, "description", source, max_len=DESCRIPTION_LIMIT),
+        "description": clip_description(
+            require_text(merged_info, "description", source), source, warnings_out
+        ),
         "summary": normalize_summary(merged_info, source),
         "tags": normalize_tags(merged_info.get("tags", []), source),
     }
@@ -1297,6 +1434,49 @@ def _build_cached_release_index(previous_mod: Optional[dict[str, Any]]) -> dict[
     }
 
 
+def _fetch_releases(
+    http: "HttpClient",
+    repository: str,
+    limit: int,
+    deadline: float,
+    *,
+    known_tags: Optional[set[str]] = None,
+    notes_out: Optional[list[str]] = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Page the Releases API newest-first, stopping as soon as it stops paying.
+
+    The API caps a page at 100, so ``max_releases`` above that used to be
+    silently clamped. Paging also lets an incremental build stop at the first
+    tag the previous catalog already knows, instead of walking the whole history
+    every run. The per-mod deadline stays the outer safety net.
+    """
+    per_page = 100
+    collected: list[dict[str, Any]] = []
+    redirects: list[str] = []
+    page = 1
+    while len(collected) < limit:
+        if time.monotonic() > deadline:
+            if notes_out is not None:
+                notes_out.append(f"{repository}: stopped paging releases at the per-mod deadline")
+            break
+        url = f"{GITHUB_API}/repos/{repository}/releases?per_page={per_page}&page={page}"
+        batch, page_redirects = http.get_json(url, use_token=True, retry_log=notes_out)
+        redirects = redirects or page_redirects
+        if not isinstance(batch, list) or not batch:
+            break
+        for release in batch:
+            tag = release.get("tag_name") if isinstance(release, dict) else None
+            if known_tags and isinstance(tag, str) and tag in known_tags and collected:
+                return collected[:limit], redirects
+            collected.append(release)
+            if len(collected) >= limit:
+                return collected[:limit], redirects
+        if len(batch) < per_page:
+            break
+        page += 1
+    return collected[:limit], redirects
+
+
 def load_github_mod(
     registration: dict[str, Any],
     source: Path,
@@ -1334,8 +1514,8 @@ def load_github_mod(
         raise ValueError(f"{source}: include_prereleases must be true or false")
 
     max_releases = registration.get("max_releases", 20)
-    if isinstance(max_releases, bool) or not isinstance(max_releases, int) or not 1 <= max_releases <= 100:
-        raise ValueError(f"{source}: max_releases must be between 1 and 100")
+    if isinstance(max_releases, bool) or not isinstance(max_releases, int) or max_releases < 1:
+        raise ValueError(f"{source}: max_releases must be a positive integer")
 
     manifest_mode = registration.get("manifest_mode", "tag_then_fallback")
     if manifest_mode not in ("tag_then_fallback", "branch_only", "mod_json_only"):
@@ -1347,9 +1527,20 @@ def load_github_mod(
     if manifest_mode == "branch_only" and not fallback_refs:
         fallback_refs = ["main", "master"]
 
-    releases_url = f"{GITHUB_API}/repos/{repository}/releases?per_page={max_releases}"
+    known_tags = {
+        str(rel.get("_manifest_ref"))
+        for rel in (previous_mod or {}).get("releases", []) or []
+        if isinstance(rel, dict) and isinstance(rel.get("_manifest_ref"), str)
+    }
     try:
-        releases, redirects = http.get_json(releases_url, use_token=True, retry_log=notes_out)
+        releases, redirects = _fetch_releases(
+            http,
+            repository,
+            max_releases,
+            deadline,
+            known_tags=known_tags if manifest_mode == "tag_then_fallback" else None,
+            notes_out=notes_out,
+        )
     except ResourceNotFound as err:
         try:
             repo_meta, _ = http.get_json(f"{GITHUB_API}/repos/{repository}", use_token=True, retry_log=notes_out)
@@ -1469,11 +1660,25 @@ def load_github_mod(
             )
             if _assets_match(cached_rel.get("assets") or [], preliminary_assets):
                 used_cache = True
+                _set_stage(warnings_out, notes_out, stage="cache")
+                notes_out.append(
+                    f"cache hit for {tag}: entry and assets unchanged since the previous catalog"
+                )
                 reused = dict(cached_rel)
                 reused["changelog"] = normalize_changelog(reused.get("changelog"), source)
                 if reused.get("source_url") and not reused.get("changelog_url"):
                     reused["changelog_url"] = reused["source_url"]
                 return reused, None, tag
+
+        if manifest_mode == "tag_then_fallback" and idx > 0 and cached_rel is not None:
+            _set_stage(warnings_out, notes_out, stage="cache")
+            previous_ref = cached_rel.get("_manifest_ref")
+            if previous_ref != tag:
+                notes_out.append(
+                    f"cache miss for {tag}: previous entry was built from {previous_ref or 'an unrecorded ref'}"
+                )
+            else:
+                notes_out.append(f"cache miss for {tag}: release assets changed")
 
         if manifest_mode in ("branch_only", "mod_json_only"):
             manifest = shared_manifest or {}
@@ -1484,6 +1689,7 @@ def load_github_mod(
             manifest_ref = tag
             manifest = None
             manifest_source = f"{effective_repository}@{tag}/{metadata_path}"
+            _set_stage(warnings_out, notes_out, stage="manifest")
             try:
                 manifest = _load_remote_manifest(
                     http,
@@ -1524,6 +1730,8 @@ def load_github_mod(
                             )
                             manifest_ref = ref
                             manifest_source = fb_src
+                            _set_stage(warnings_out, notes_out, stage="source")
+                            notes_out.append(f"{metadata_path} missing at {tag}; read {ref} instead")
                             break
                         except ResourceNotFound:
                             continue
@@ -1538,13 +1746,17 @@ def load_github_mod(
                 )
                 return None, None, manifest_ref
 
+        _set_stage(warnings_out, notes_out, stage="compatibility")
         mc_raw = manifest.get("minecraft_versions")
         if mc_raw is None or (override_mode == "override" and registration.get("minecraft_versions")):
+            if mc_raw is not None and mc_raw != registration.get("minecraft_versions"):
+                notes_out.append(f"{tag}: minecraft_versions replaced by mod.json")
             mc_raw = registration.get("minecraft_versions", mc_raw)
         elif not mc_raw:
             mc_raw = registration.get("minecraft_versions")
         minecraft_versions = normalize_minecraft_versions(mc_raw, manifest_source)
 
+        _set_stage(warnings_out, notes_out, stage="assets")
         assets = collect_release_assets(
             effective_repository, release, manifest, registration, override_mode, manifest_source, prev_sha_map
         )
@@ -1580,17 +1792,42 @@ def load_github_mod(
 
         return entry, (manifest, manifest_source, manifest_ref), manifest_ref
 
+    def _process_or_freeze(idx: int, release: dict[str, Any], tag: str, expected_version: str):
+        """Freeze only the release that failed, so one bad fetch does not drop the mod."""
+        try:
+            return _process_candidate(idx, release, tag, expected_version)
+        except TransientHttpError as error:
+            _set_stage(warnings_out, notes_out, stage="cache")
+            published_at = (release.get("published_at") or release.get("created_at") or "").strip()
+            frozen = cached_index.get((expected_version, published_at))
+            if frozen is not None:
+                notes_out.append(f"{tag}: {error}; kept the previously published entry for this release")
+                return dict(frozen), None, tag
+            notes_out.append(f"{tag}: {error}; release left out of this build")
+            return None, None, tag
+
     if manifest_mode == "tag_then_fallback" and len(candidates) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
-            futures = [pool.submit(_process_candidate, idx, rel, tag, ver) for idx, (rel, tag, ver) in enumerate(candidates)]
+            futures = [
+                pool.submit(_process_or_freeze, idx, rel, tag, ver)
+                for idx, (rel, tag, ver) in enumerate(candidates)
+            ]
             processed = [f.result() for f in futures]
     else:
-        processed = [_process_candidate(idx, rel, tag, ver) for idx, (rel, tag, ver) in enumerate(candidates)]
+        processed = [_process_or_freeze(idx, rel, tag, ver) for idx, (rel, tag, ver) in enumerate(candidates)]
 
+    processed_refs: set[str] = set()
+    processed_versions: set[str] = set()
     for entry, info_ctx, _ in processed:
         if entry is None:
             continue
         catalog_releases.append(entry)
+        ref = entry.get("_manifest_ref")
+        if isinstance(ref, str):
+            processed_refs.add(ref)
+        version = entry.get("version")
+        if isinstance(version, str):
+            processed_versions.add(version)
         if catalog_mod is None and info_ctx is not None:
             manifest, manifest_source, manifest_ref = info_ctx
             catalog_mod = build_mod_info_from_sources(
@@ -1601,7 +1838,33 @@ def load_github_mod(
                 repository=effective_repository,
                 ref=manifest_ref,
                 hub_raw_base=hub_raw_base,
+                warnings_out=warnings_out,
             )
+
+    # Pagination stops at the first tag the previous catalog already knows. Those
+    # older entries are immutable per tag, so they carry forward untouched instead
+    # of being re-fetched; anything newer was rebuilt above.
+    carried = 0
+    if manifest_mode == "tag_then_fallback":
+        for previous_release in (previous_mod or {}).get("releases", []) or []:
+            if not isinstance(previous_release, dict):
+                continue
+            ref = previous_release.get("_manifest_ref")
+            if not isinstance(ref, str) or ref in processed_refs:
+                continue
+            if previous_release.get("version") in processed_versions:
+                continue
+            if not previous_release.get("assets"):
+                continue
+            catalog_releases.append(dict(previous_release))
+            processed_refs.add(ref)
+            version = previous_release.get("version")
+            if isinstance(version, str):
+                processed_versions.add(version)
+            carried += 1
+    if carried and notes_out is not None:
+        _set_stage(warnings_out, notes_out, stage="cache")
+        notes_out.append(f"carried {carried} unchanged release(s) forward from the previous catalog")
 
     if catalog_mod is None or not catalog_releases:
         raise ValueError(f"{source}: no valid GitHub releases were discovered")
@@ -1711,8 +1974,8 @@ def load_url_mod(
     metadata_url = require_https(require_text(registration, "metadata_url", source), "metadata_url", source)
     override_mode, _ = extract_registration_overrides(registration)
     max_releases = registration.get("max_releases", 20)
-    if isinstance(max_releases, bool) or not isinstance(max_releases, int) or not 1 <= max_releases <= 100:
-        raise ValueError(f"{source}: max_releases must be between 1 and 100")
+    if isinstance(max_releases, bool) or not isinstance(max_releases, int) or max_releases < 1:
+        raise ValueError(f"{source}: max_releases must be a positive integer")
 
     history = registration.get("metadata_urls", [])
     if not isinstance(history, list) or len(history) > 100 or any(not isinstance(u, str) for u in history):
@@ -1738,6 +2001,7 @@ def load_url_mod(
         metadata_url=metadata_url,
         hub_raw_base=hub_raw_base,
         is_url_provider=True,
+        warnings_out=warnings_out,
     )
 
     prev_sha_map = _previous_sha256_by_url(previous_mod)
@@ -1921,6 +2185,26 @@ def _process_mod_icon(
     return None
 
 
+def _describe_previous_catalog(previous_catalog: Optional[dict[str, Any]]) -> Optional[str]:
+    """Say how old the catalog used for fallback is, and warn when it is stale."""
+    if not isinstance(previous_catalog, dict):
+        return "unavailable; frozen entries cannot be carried forward"
+    generated_at = previous_catalog.get("generated_at")
+    if not isinstance(generated_at, str):
+        return "no generated_at recorded; age unknown"
+    try:
+        built = datetime.fromisoformat(generated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return f"unreadable generated_at {generated_at!r}"
+    age_days = (datetime.now(timezone.utc) - built).days
+    if age_days >= FALLBACK_STALE_DAYS:
+        return (
+            f"built {age_days} days ago ({generated_at}); anything frozen or carried forward "
+            f"is at least that old"
+        )
+    return f"built {age_days} day(s) ago ({generated_at})"
+
+
 def load_previous_catalog(http: HttpClient, fallback_url: str) -> tuple[dict[str, dict[str, Any]], Optional[dict[str, Any]]]:
     if not fallback_url:
         return {}, None
@@ -2094,6 +2378,7 @@ def process_single_mod(
     mod_id = source.parent.name
     report = ModReport(mod_id=mod_id, source=source)
 
+    report.stage = "manifest"
     schema_errors, schema_warnings = validate_mod_registration_file(source)
     report.warnings.extend(schema_warnings)
     if schema_errors:
@@ -2118,6 +2403,7 @@ def process_single_mod(
     previous = previous_mods.get(mod_id)
 
     try:
+        report.stage = "source"
         if provider == "static":
             mod = load_static_mod(
                 data,
@@ -2275,13 +2561,17 @@ def _escape_gh_annotation(text: str) -> str:
 
 
 def emit_github_annotations(reports: list[ModReport]) -> None:
+    """Emit annotations, tagged with the stage that produced each message."""
     for rep in reports:
         rel_file = rep.source.relative_to(ROOT).as_posix() if rep.source.is_relative_to(ROOT) else str(rep.source)
         escaped_file = _escape_gh_annotation(rel_file)
+        stages = {(d.severity, d.message): d.stage for d in rep.diagnostics}
         for warn in rep.warnings:
-            print(f"::warning file={escaped_file}::{_escape_gh_annotation(warn)}")
+            stage = stages.get(("warn", warn), rep.stage)
+            print(f"::warning file={escaped_file}::{_escape_gh_annotation(f'[{stage}] {warn}')}")
         for err in rep.errors:
-            print(f"::error file={escaped_file}::{_escape_gh_annotation(err)}")
+            stage = stages.get(("error", err), rep.stage)
+            print(f"::error file={escaped_file}::{_escape_gh_annotation(f'[{stage}] {err}')}")
 
 
 def render_markdown_summary(
@@ -2290,6 +2580,7 @@ def render_markdown_summary(
     catalog_size_bytes: Optional[int],
     changed: Optional[bool],
     mode_label: str,
+    fallback_note: Optional[str] = None,
 ) -> str:
     counts = {s: 0 for s in ("ok", "cached", "frozen", "skipped", "removed", "unavailable", "warn", "error")}
     for rep in reports:
@@ -2309,11 +2600,13 @@ def render_markdown_summary(
         lines.append(f"- **Minified catalog size**: {catalog_size_bytes:,} bytes")
     if changed is not None:
         lines.append(f"- **Catalog changed**: {'yes' if changed else 'no (deploy skipped)'}")
+    if fallback_note:
+        lines.append(f"- **Previous catalog**: {fallback_note}")
 
     lines.extend([
         "",
-        "| Mod | Provider | Status | Latest | Releases | Icon | Notes |",
-        "| --- | --- | --- | --- | ---: | --- | --- |",
+        "| Mod | Provider | Outcome | Status | Latest | Releases | Icon | Notes |",
+        "| --- | --- | --- | --- | --- | ---: | --- | --- |",
     ])
     for rep in reports:
         combined = rep.errors + rep.warnings + rep.notes + ([rep.note] if rep.note else [])
@@ -2322,10 +2615,42 @@ def render_markdown_summary(
         if len(detail) > 160:
             detail = detail[:157] + "…"
         lines.append(
-            f"| `{rep.mod_id}` | {rep.provider} | {rep.status.upper()} | "
+            f"| `{rep.mod_id}` | {rep.provider} | {rep.outcome} | {rep.status.upper()} | "
             f"{rep.latest_version or '-'} | {rep.releases_count} | {rep.icon_summary} | {detail} |"
         )
+
+    detail_block = _render_diagnostics(reports)
+    if detail_block:
+        lines.extend(["", detail_block])
     return "\n".join(lines) + "\n"
+
+
+def _render_diagnostics(reports: list[ModReport]) -> str:
+    """Per-mod diagnostics grouped by stage, for anything that is not a plain OK."""
+    interesting = [r for r in reports if r.diagnostics and r.status not in ("ok", "skipped")]
+    if not interesting:
+        return ""
+
+    lines = ["### Diagnostics", ""]
+    for rep in sorted(interesting, key=lambda r: r.mod_id):
+        lines.append(f"**`{rep.mod_id}`** — {rep.outcome} ({rep.status})")
+        by_stage: dict[str, list[Diagnostic]] = {}
+        for diagnostic in rep.diagnostics:
+            by_stage.setdefault(diagnostic.stage, []).append(diagnostic)
+        for stage in DIAGNOSTIC_STAGES:
+            entries = by_stage.pop(stage, None)
+            if not entries:
+                continue
+            lines.append(f"- *{stage}*")
+            for diagnostic in entries:
+                marker = {"error": "error", "warn": "warning", "note": "note"}[diagnostic.severity]
+                lines.append(f"  - {marker}: {diagnostic.message}")
+        for stage, entries in by_stage.items():
+            lines.append(f"- *{stage}*")
+            for diagnostic in entries:
+                lines.append(f"  - {diagnostic.severity}: {diagnostic.message}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 def _select_sources(args: argparse.Namespace) -> tuple[list[Path], list[Path], list[ModReport]]:
@@ -2461,6 +2786,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         previous_mods, previous_catalog = load_previous_catalog(http, fallback_url)
+        fallback_note = _describe_previous_catalog(previous_catalog)
         verified_urls: dict[str, str] = {}
         if args.sweep_links and fallback_url and not args.check_only:
             verified_urls = load_verified_cache(http, fallback_url.rsplit("/", 1)[0] + "/verified.json")
@@ -2560,6 +2886,7 @@ def main(argv: list[str] | None = None) -> int:
             catalog_size_bytes=catalog_size,
             changed=changed,
             mode_label="PR Validation" if args.check_only else "Catalog Build",
+            fallback_note=fallback_note,
         )
         print(summary_md)
 

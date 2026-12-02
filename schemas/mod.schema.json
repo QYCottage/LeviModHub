@@ -250,8 +250,7 @@
     "include_prereleases": { "type": "boolean" },
     "max_releases": {
       "type": "integer",
-      "minimum": 1,
-      "maximum": 100
+      "minimum": 1
     },
     "metadata_url": { "$ref": "#/$defs/httpsUrl" },
     "metadata_urls": {

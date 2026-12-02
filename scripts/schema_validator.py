@@ -176,8 +176,8 @@ def validate_mod_registration_file(
         if not isinstance(repo, str) or not REPO_PATTERN.fullmatch(repo.strip()):
             errors.append(f"{path}: repository must be owner/name")
         max_rel = data.get("max_releases", 20)
-        if isinstance(max_rel, bool) or not isinstance(max_rel, int) or not 1 <= max_rel <= 100:
-            errors.append(f"{path}: max_releases must be an integer between 1 and 100")
+        if isinstance(max_rel, bool) or not isinstance(max_rel, int) or max_rel < 1:
+            errors.append(f"{path}: max_releases must be a positive integer")
         meta_path = data.get("metadata_path", "levimod.json")
         if (
             not isinstance(meta_path, str)
@@ -199,8 +199,8 @@ def validate_mod_registration_file(
         if not is_valid_https_url(data.get("metadata_url")):
             errors.append(f"{path}: metadata_url must be an HTTPS URL")
         max_rel = data.get("max_releases", 20)
-        if isinstance(max_rel, bool) or not isinstance(max_rel, int) or not 1 <= max_rel <= 100:
-            errors.append(f"{path}: max_releases must be an integer between 1 and 100")
+        if isinstance(max_rel, bool) or not isinstance(max_rel, int) or max_rel < 1:
+            errors.append(f"{path}: max_releases must be a positive integer")
         history = data.get("metadata_urls", [])
         if not isinstance(history, list) or len(history) > 100 or not all(is_valid_https_url(u) for u in history):
             errors.append(f"{path}: metadata_urls must contain up to 100 HTTPS URLs")

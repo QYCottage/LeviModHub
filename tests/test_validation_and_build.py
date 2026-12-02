@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import random
+import re
 import json
 import struct
 import sys
@@ -47,13 +48,19 @@ class FakeHttpClient:
         self.hash_map = hash_map or {}
         self.requested_urls = []
 
+    @staticmethod
+    def _page_key(url: str) -> str:
+        """Collapse a paged releases URL onto the fixture key used in tests."""
+        return re.sub(r"&page=\d+", "", re.sub(r"per_page=\d+", "per_page=20", url))
+
     def get_json(self, url: str, *, use_token: bool = False, retry_log=None):
         self.requested_urls.append(url)
-        if url in self.transient_urls:
+        if url in self.transient_urls or self._page_key(url) in self.transient_urls:
             raise build_catalog.TransientHttpError(f"HTTP 503 for {url}")
-        if url not in self.json_map:
+        key = url if url in self.json_map else self._page_key(url)
+        if key not in self.json_map:
             raise build_catalog.ResourceNotFound(url)
-        return self.json_map[url], self.redirects.get(url, [])
+        return self.json_map[key], self.redirects.get(key, [])
 
     def get_text(self, url: str, *, retry_log=None) -> str:
         self.requested_urls.append(url)
@@ -873,7 +880,7 @@ class CatalogBuilderTests(unittest.TestCase):
             )
 
     def test_tag_manifest_release_is_still_reused(self):
-        """A release whose metadata came from its own tag keeps the cache."""
+        """A known tag-manifest release survives a rebuild without being refetched."""
         with tempfile.TemporaryDirectory() as tmp:
             mod_json, fake1 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
             mod1, rep1, _ = build_catalog.process_single_mod(
@@ -895,8 +902,18 @@ class CatalogBuilderTests(unittest.TestCase):
                 strict=False, reuse_immutable=True, validate_icons=False,
                 normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
             )
-            self.assertEqual(rep2.status, "cached")
+            # Pagination stops at the first tag the previous catalog knows, so the
+            # older release is carried forward rather than fetched and re-cached.
             self.assertEqual(len(mod2["releases"]), 2)
+            by_version = {r["version"]: r for r in mod2["releases"]}
+            self.assertEqual(by_version["1.1.0"]["minecraft_versions"], ["1.26.45.1"])
+            self.assertEqual(by_version["1.1.0"]["_manifest_ref"], "v1.1.0")
+            self.assertTrue(
+                any("carried" in n for n in rep2.notes),
+                "expected a carry-forward note for the unchanged older release",
+            )
+            tag_fetch = "https://raw.githubusercontent.com/dev/ttf/v1.1.0/levimod.json"
+            self.assertNotIn(tag_fetch, fake2.requested_urls)
 
     def test_release_transitions_from_fallback_to_tag_manifest(self):
         """Once a tag manifest appears, the release stops relying on the branch copy."""
@@ -994,6 +1011,150 @@ class CatalogBuilderTests(unittest.TestCase):
         self.assertEqual(
             build_catalog._reusable_digest(prev, "https://example.com/a.levipack", 999), "b" * 64
         )
+
+    def test_releases_pagination_pages_past_the_api_limit(self):
+        """max_releases above 100 must page instead of being silently clamped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "paged"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "paged",
+                    "provider": "github",
+                    "repository": "dev/paged",
+                    "manifest_mode": "mod_json_only",
+                    "max_releases": 150,
+                    "minecraft_versions": ["1.26.45.1"],
+                    "info": {"name": "Paged", "author": "Dev", "description": "Many releases."},
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            def _release(n):
+                return {
+                    "tag_name": f"v1.{n}.0",
+                    "published_at": f"2026-01-01T00:00:{n % 60:02d}Z",
+                    "html_url": f"https://github.com/dev/paged/releases/tag/v1.{n}.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": "p.levipack",
+                        "browser_download_url":
+                            f"https://github.com/dev/paged/releases/download/v1.{n}.0/p.levipack",
+                        "digest": "sha256:" + "a" * 64,
+                    }],
+                }
+
+            pages = {
+                1: [_release(n) for n in range(150, 50, -1)],
+                2: [_release(n) for n in range(50, 0, -1)],
+            }
+
+            class PagedHttp(FakeHttpClient):
+                def get_json(self, url, *, use_token=False, retry_log=None):
+                    self.requested_urls.append(url)
+                    if "page=1" in url:
+                        return pages[1], []
+                    if "page=2" in url:
+                        return pages[2], []
+                    raise build_catalog.ResourceNotFound(url)
+
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, PagedHttp(),
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod, rep.errors)
+            self.assertEqual(len(mod["releases"]), 150)
+
+    def test_transient_failure_freezes_one_release_not_the_mod(self):
+        """A single failed release keeps its previous entry; the mod still publishes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            mod1, _, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod1)
+
+            # Make the previous entries look branch-derived so pagination does not
+            # short-circuit, which is what puts the older release through the fetcher.
+            previous = json.loads(json.dumps(mod1))
+            for release in previous["releases"]:
+                release["_manifest_ref"] = "main"
+
+            mod_json2, fake2 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            fake2.transient_urls.add("https://raw.githubusercontent.com/dev/ttf/v1.1.0/levimod.json")
+            mod2, rep2, _ = build_catalog.process_single_mod(
+                mod_json2, {"ttf": previous}, fake2,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod2, rep2.errors)
+            by_version = {r["version"]: r for r in mod2["releases"]}
+            self.assertIn("1.1.0", by_version, "the mod should keep the frozen release")
+            self.assertEqual(by_version["1.1.0"]["_manifest_ref"], "main", "the frozen entry is served as published")
+            self.assertTrue(any("kept the previously published entry" for n in rep2.notes))
+
+    def test_over_long_description_is_trimmed_with_a_warning(self):
+        """A long description is clipped and reported, never silently dropped."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "longdesc"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "longdesc",
+                    "name": "Long",
+                    "author": "Dev",
+                    "description": "word " * 400,
+                    "releases": [{
+                        "version": "1.0.0",
+                        "minecraft_versions": ["1.26.45.1"],
+                        "download_type": "browser",
+                        "download_url": "https://example.com/dl",
+                        "published_at": "2026-10-01T00:00:00Z",
+                    }],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            mod, rep, _ = build_catalog.process_single_mod(
+                mod_json, {}, FakeHttpClient(),
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod, rep.errors)
+            self.assertLessEqual(len(mod["description"]), 1000)
+            self.assertTrue(any("trimmed to 1000" in w for w in rep.warnings))
+
+    def test_report_outcome_and_stage_attribution(self):
+        """Diagnostics carry a stage, and the outcome says what happened."""
+        rep = build_catalog.ModReport(mod_id="x", source=Path("mods/x/mod.json"), status="frozen")
+        self.assertEqual(rep.outcome, "retained")
+        rep.stage = "manifest"
+        rep.warnings.append("bad thing")
+        rep.warnings.append("asset thing", "assets")
+        self.assertEqual([d.stage for d in rep.diagnostics], ["manifest", "assets"])
+        self.assertEqual([d.severity for d in rep.diagnostics], ["warn", "warn"])
+        self.assertEqual(rep.summary_counts(), {"manifest": 1, "assets": 1})
+
+    def test_previous_catalog_age_is_reported(self):
+        from datetime import datetime, timedelta, timezone
+
+        old = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        note = build_catalog._describe_previous_catalog({"generated_at": old})
+        self.assertIn("30 days ago", note)
+        self.assertIn("at least that old", note)
+        self.assertIn("unavailable", build_catalog._describe_previous_catalog(None))
 
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
