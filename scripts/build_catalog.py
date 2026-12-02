@@ -499,6 +499,7 @@ class ModReport:
     # itself. The summary links the name and the version to these.
     source_url: str = ""
     latest_url: str = ""
+    release_links: list[tuple[str, str]] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
     notes: DiagnosticList = field(init=False)
     warnings: DiagnosticList = field(init=False)
@@ -2253,6 +2254,14 @@ def _link_targets(
         report.source_url = str(mod.get("homepage_url") or "") or _file_url(newest)
         report.latest_url = _file_url(newest)
 
+    report.release_links = [
+        (
+            str(release.get("version") or "?"),
+            str(release.get("source_url") or "") or _file_url(release),
+        )
+        for release in releases
+    ]
+
 
 def _apply_legacy_names(mod: dict[str, Any], previous_mods: dict[str, dict[str, Any]]) -> dict[str, Any]:
     previous = previous_mods.get(mod["id"], {})
@@ -2854,14 +2863,19 @@ def render_markdown_summary(
             lines.append(f"| {_mod_link(by_id[mod_id])} | {_cell(summary)} |")
 
     # 4. what shipped
-    lines.extend(["", f"### Published ({len(published)})", "",
-                  "| Mod | Latest | Releases |", "| --- | --- | ---: |"])
+    total_versions = sum(len(r.release_links) for r in published)
+    lines.extend(["", f"### Published ({len(published)} mods, {total_versions} versions)", "",
+                  "| Mod | Versions |", "| --- | --- |"])
     for rep in published:
-        latest = rep.latest_version or "-"
-        if rep.latest_version and rep.latest_url:
-            latest = f"[{latest}]({rep.latest_url})"
+        if rep.release_links:
+            versions = "<br>".join(
+                f"[{version}]({url})" if url else version
+                for version, url in rep.release_links
+            )
+        else:
+            versions = "-"
         suffix = " *(retained)*" if rep.status == "frozen" else ""
-        lines.append(f"| {_mod_link(rep)} | {latest}{suffix} | {rep.releases_count} |")
+        lines.append(f"| {_mod_link(rep)}{suffix} | {versions} |")
 
     detail_block = _render_diagnostics(reports)
     if detail_block:
