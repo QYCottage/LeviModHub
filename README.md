@@ -6,6 +6,16 @@ Mods can still use the old manual catalog format. Mods can also use automatic up
 
 Discord developers can publish releases and updates using `[LeviMod]` messages in the forum posts they created. See [Discord publishing](docs/discord-publishing.md) for ownership rules, the release format, optional update fields and attachment mirroring.
 
+## Documentation
+
+| Page | Covers |
+| --- | --- |
+| [Discord publishing](docs/discord-publishing.md) | `[LeviMod]` forum publishing, ownership rules, and attachment mirroring |
+| [Hub behavior & error handling](docs/hub-behavior.md) | Retries, exception catches, `branch_only` / `frozen` fallbacks, caching, and dead-link sweep |
+| [`mod.json` reference](docs/mod-json.md) | All registration fields, `override_mode`, `manifest_mode`, and provider examples |
+| [`levimod.json` reference](docs/levimod-json.md) | Upstream manifest fields, `release_assets`, inline `releases[]`, and `sha256` rules |
+| [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Allowed icon formats, normalization, additive `catalog.json` fields, artifacts, and workflows |
+
 The catalog supports `summary` for the mod card, `description` for the full explanation, and a `changelog` on each release. Add `info.summary` and top-level `changelog` to release manifests to use these fields. Existing manifests remain compatible; a card summary is derived from their description. URL registrations may retain immutable snapshots in `metadata_urls` so closely spaced updates preserve release history.
 
 ## GitHub Releases
@@ -122,12 +132,13 @@ For a page such as MediaFire, use:
 "type": "browser"
 ```
 
-For a direct `.levipack`, `.so`, or `.zip` URL, use:
+For a direct `.levipack`, `.so`, `.zip`, or `.mcmod` URL, include `sha256`:
 
 ```json
 "download": {
   "type": "direct",
-  "url": "https://example.com/YourMod.levipack"
+  "url": "https://example.com/YourMod.levipack",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
@@ -137,7 +148,8 @@ If a direct URL does not end with the real file name, add `name`:
 "download": {
   "type": "direct",
   "url": "https://example.com/download?id=123",
-  "name": "YourMod.levipack"
+  "name": "YourMod.levipack",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 }
 ```
 
@@ -191,76 +203,6 @@ Multiple versions can be listed:
 
 The old manual `mod.json` format is still supported.
 
-Developers can move to either `provider: "github"` or `provider: "url"` when they are ready.
+Developers can move to either `provider: "github"` or `provider: "url"` when they are ready. See [the documentation index](#documentation) above for advanced `mod.json` overrides, `levimod.json` fields, icon rules, and CI behavior.
 
-## Advanced `mod.json` controls and fallbacks
-
-For `github` and `url` providers, `mods/<id>/mod.json` can also define hub-level fallbacks or overrides without breaking upstream manifests:
-
-- `override_mode`: `"fallback"` (default, fills missing fields) or `"override"` (`mod.json` values replace upstream `levimod.json` values).
-- `info` / `overrides`: override or supply `name`, `author`, `summary`, `description`, `icon_url`, `homepage_url`, `tags`, `license`, `screenshots`, `links`, `architectures`, `dependencies`, or `min_launcher_version`.
-- `release_assets`: override or supply `include`, `exclude`, `labels`, and `abis` mappings.
-- `fallback_refs`: ordered branch/ref list (e.g. `["main", "master"]`) checked when a release tag lacks `levimod.json`.
-- `manifest_mode` (`github` provider):
-  - `"tag_then_fallback"` (default): fetch `levimod.json` at the release tag, falling back to `fallback_refs` on the newest candidate release only.
-  - `"branch_only"`: fetch `levimod.json` once from `fallback_refs` and apply its metadata to all matching releases.
-  - `"mod_json_only"`: generate releases directly from GitHub Releases using `mod.json` (`info`, `minecraft_versions`, `release_assets`) with no `levimod.json` needed.
-- `deprecated` (`true`), `deprecation_reason`, `replaced_by`, and `maintainers`: mark migrated mods or record hub maintainers.
-
-Example GitHub override / tagless configuration:
-
-```json
-{
-  "id": "your-mod-id",
-  "provider": "github",
-  "repository": "you/your-mod",
-  "manifest_mode": "branch_only",
-  "fallback_refs": ["main", "master"],
-  "override_mode": "override",
-  "info": {
-    "summary": "Custom summary shown in the hub.",
-    "icon_url": "https://example.com/custom-icon.webp",
-    "license": "MIT"
-  },
-  "release_assets": {
-    "abis": {
-      "libYourMod-arm64.so": "arm64-v8a"
-    }
-  }
-}
-```
-
-## Extended `levimod.json` and `catalog.json` fields
-
-`catalog.json` keeps `schema_version: 2` and all existing fields intact so older LeviLauncher builds continue working unchanged. New fields are strictly additive and ignored by older launchers:
-
-- Top-level: `generated_at` (plus minified JSON formatting for smaller downloads).
-- Per mod (`info` in `levimod.json` or `mod.json`, or derived by the hub): `readme_url`, `icon_sha256`, `license`, `screenshots`, `dependencies`, `min_launcher_version`, `deprecated`, `deprecation_reason`, `replaced_by`, `latest_version`, and `updated_at`.
-- Per release / asset: `changelog_url`, `prerelease`, `min_launcher_version`, and `abi` (`arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`, `universal` — set explicitly or inferred from asset filenames). Inline `changelog` is capped to a 280-character preview (`changelog_url` holds the full release notes) and `description` is capped at 1,000 characters.
-- Direct asset extensions: `.levipack`, `.zip`, `.so`, and `.mcmod`.
-- Inline `releases[]` for `url` provider: `levimod.json` may include a `releases` array directly so `url` mods can publish release history in a single manifest file instead of maintaining separate snapshot URLs.
-- Required `sha256` on `direct` downloads: `static` (`mod.json`) and `url` (`levimod.json`) releases with `download_type: "direct"` must provide a 64-hex `sha256` digest; non-`github.com` direct hosts are allowed with a warning.
-
-### Generated publish artifacts (`dist/`)
-
-- `catalog.json` — minified `schema_version: 2` mod catalog.
-- `meta.json` — `generated_at`, `mod_count`, `sha256` (digest of the catalog's `mods` array), `changed`, and `size_bytes` for cheap change detection.
-- `verified.json` — `{ "updated_at": ..., "urls": { "<url>": "<last verified ISO-8601>" } }` backing the incremental link sweep.
-- `icons/<id>.webp` — hub-hosted, metadata-stripped, `≤ 512×512` icons (`icon_url` points here; `icon_sha256` records the served digest).
-
-## Icons and validation
-
-- Supported icon formats: **static PNG, WebP, and JPEG** (matching Android Glide support via `icon_url`, `info.icon`, or local `mods/<id>/icon.<ext>`). Animated PNG/WebP, GIF, SVG, AVIF, and JPEG XL are rejected; PNG or WebP is recommended because JPEG lacks alpha transparency.
-- Limits: `32×32` to `1024×1024` (recommended `≤ 512×512`, square), max `1 MiB` (recommended `≤ 256 KiB`). Add `"shared_icon_ok": true` when multiple mods intentionally share author branding.
-- Hub normalization & security: during catalog builds, valid icons are decoded, stripped of metadata, resized to `≤ 512×512`, re-encoded to canonical WebP under `icons/<id>.webp` with `icon_sha256`, and checked for exact/near-duplicate hashes. Opt-in `--clamav` remains available for local scans only (not run in CI).
-- Pull requests run offline schema validation (`schemas/mod.schema.json` and `schemas/levimod.schema.json`), unit tests, a live 3-provider smoke check, and strict diff-only checks on changed mods.
-- The catalog publish workflow runs with `--keep-going` every **24 hours**, checks the newest release of every mod plus 50 rotating older asset URLs (`SWEEP_OLD_SLICE_LIMIT = 50`), prunes 404/410 links from `catalog.json` only (never editing `mod.json`), freezes transient upstream failures, and skips GitHub Pages deployment when the catalog has not changed.
-
-Local validation commands:
-
-```bash
-python scripts/schema_validator.py
-python scripts/build_catalog.py --check-only --mods your-mod-id --strict --validate-icons
-python -m unittest discover -s tests -v
-```
 

@@ -1,0 +1,137 @@
+# `mod.json` Reference
+
+Every mod lives at `mods/<id>/mod.json`. Its folder name must exactly match `id`, and all files are validated offline against [schemas/mod.schema.json](../schemas/mod.schema.json).
+
+## 1. Common fields (all providers)
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | string | Yes | Unique lowercase ID matching folder name (`^[a-z0-9][a-z0-9._-]{0,63}$`). |
+| `provider` | string | No | `"static"` (default when omitted), `"github"`, or `"url"`. |
+| `enabled` | boolean | No | Set `false` to disable a mod cleanly without deleting its registration (`true` by default). |
+| `schema_version` | integer | No | Optional registration schema version (`1` or `2`). |
+| `override_mode` | string | No | `"fallback"` (default: `mod.json` fills missing upstream fields) or `"override"` (`mod.json` replaces upstream fields). |
+| `info` / `overrides` | object | No | Hub-level metadata overrides/fallbacks (`name`, `author`, `summary`, `description`, `homepage_url`, `icon_url`, `icon`, `tags`, `license`, `screenshots`, `links`, `dependencies`, `min_launcher_version`). |
+| `release_assets` | object | No | Override or default asset rules (`include`, `exclude`, `labels`, `abis`). |
+| `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
+| `shared_icon_ok` | boolean | No | Set `true` when multiple mods intentionally share author branding to suppress duplicate-icon warnings. |
+| `deprecated` | boolean | No | Marks the mod as deprecated in `catalog.json`. |
+| `deprecation_reason` | string | No | Short explanation (capped at `200` chars in `catalog.json`). |
+| `replaced_by` | string | No | Replacement mod `id` when migrating users. |
+| `maintainers` | string[] | No | GitHub usernames of hub maintainers for this mod. |
+
+## 2. `provider: "github"` fields
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `repository` | string | Required | `owner/name` GitHub repository slug. |
+| `metadata_path` | string | `"levimod.json"` | Repository-relative path to the upstream manifest. |
+| `tag_prefix` | string | `"v"` | Prefix stripped from release tags before comparing to `version` (use `""` for untagged prefixes like `1.0.0`). |
+| `bootstrap_ref` | string \| null | `""` | Legacy single fallback branch/ref name (merged into `fallback_refs`). |
+| `fallback_refs` | string[] | `[]` | Ordered list of branch/ref names (e.g. `["main", "master"]`). |
+| `manifest_mode` | string | `"tag_then_fallback"` | `"tag_then_fallback"` (check tag, fallback to `fallback_refs` on newest candidate only), `"branch_only"` (read manifest once from `fallback_refs` for all releases), or `"mod_json_only"` (use `mod.json` without any `levimod.json`). |
+| `include_prereleases` | boolean | `false` | Set `true` to include GitHub prereleases. |
+| `max_releases` | integer | `20` | Maximum releases fetched/retained (`1`–`100`). |
+
+### Example: `github` with `branch_only` (stale tag manifests)
+
+```json
+{
+  "id": "anviluncapped",
+  "provider": "github",
+  "repository": "TANGY009/AnvilUncapped",
+  "metadata_path": "levimod.json",
+  "bootstrap_ref": "main",
+  "manifest_mode": "branch_only",
+  "include_prereleases": false,
+  "max_releases": 20,
+  "enabled": true
+}
+```
+
+### Example: `github` with `mod_json_only` (no upstream `levimod.json`)
+
+```json
+{
+  "id": "your-mod-id",
+  "provider": "github",
+  "repository": "you/your-mod",
+  "manifest_mode": "mod_json_only",
+  "minecraft_versions": ["1.26.5X.X"],
+  "info": {
+    "name": "Your Mod",
+    "author": "Your Name",
+    "description": "Full explanation of your mod.",
+    "tags": ["Utility"],
+    "license": "MIT"
+  },
+  "release_assets": {
+    "include": ["*.levipack", "*.so"],
+    "abis": {
+      "libYourMod-arm64-v8a.so": "arm64-v8a"
+    }
+  }
+}
+```
+
+### Example: `github` with `override` hub branding
+
+```json
+{
+  "id": "your-mod-id",
+  "provider": "github",
+  "repository": "you/your-mod",
+  "override_mode": "override",
+  "shared_icon_ok": true,
+  "info": {
+    "summary": "Short custom hub card summary.",
+    "icon_url": "https://example.com/custom-icon.webp"
+  }
+}
+```
+
+## 3. `provider: "url"` fields
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `metadata_url` | string | Required | HTTPS URL to the current `levimod.json`. |
+| `metadata_urls` | string[] | `[]` | Up to `100` immutable historical `levimod.json` snapshot URLs. |
+| `max_releases` | integer | `20` | Maximum releases retained (`1`–`100`). |
+
+```json
+{
+  "id": "your-mod-id",
+  "provider": "url",
+  "metadata_url": "https://raw.githubusercontent.com/you/your-mod/main/levimod.json",
+  "max_releases": 20,
+  "enabled": true
+}
+```
+
+## 4. `provider: "static"` fields
+
+Used when `provider` is omitted or `"static"`. Requires `name`, `author`, `description`, and a non-empty `releases` array.
+
+- Each release requires `version`, `minecraft_versions`, `download_type` (`"direct"`, `"browser"`, or `"ad"`), `download_url` (HTTPS), and `published_at` (ISO-8601 with timezone).
+- **`direct` releases require `sha256`** (64-hex digest) and must end in `.levipack`, `.zip`, `.so`, or `.mcmod`. Optional fields: `label`, `abi`, `size`, `changelog`, `source_url`, `prerelease`, `min_launcher_version`.
+- `browser` and `ad` releases do **not** require `sha256`.
+
+```json
+{
+  "id": "example-static",
+  "name": "Example Mod",
+  "author": "Your Name",
+  "description": "Manual static mod entry.",
+  "tags": ["Utility"],
+  "releases": [
+    {
+      "version": "1.0.0",
+      "minecraft_versions": ["1.26.45.1"],
+      "download_type": "direct",
+      "download_url": "https://github.com/you/repo/releases/download/v1.0.0/Example.levipack",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "published_at": "2026-10-01T00:00:00Z"
+    }
+  ]
+}
+```
