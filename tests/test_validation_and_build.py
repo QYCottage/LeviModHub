@@ -792,6 +792,137 @@ class CatalogBuilderTests(unittest.TestCase):
                 strict=True,
             )
 
+    def _ttf_fixture(self, tmp, mc, *, tag_manifest=True, fallback_manifest=True, releases=2):
+        """Build a tag_then_fallback mod where tag manifests may or may not exist."""
+        mod_dir = Path(tmp) / "ttf"
+        mod_dir.mkdir(exist_ok=True)
+        mod_json = mod_dir / "mod.json"
+        mod_json.write_text(
+            json.dumps({
+                "id": "ttf",
+                "provider": "github",
+                "repository": "dev/ttf",
+                "manifest_mode": "tag_then_fallback",
+                "fallback_refs": ["main"],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        releases_url = "https://api.github.com/repos/dev/ttf/releases?per_page=20"
+        rels = []
+        for n in range(releases, 0, -1):
+            rels.append({
+                "tag_name": f"v1.{n}.0",
+                "published_at": f"2026-1{n}-01T00:00:00Z",
+                "html_url": f"https://github.com/dev/ttf/releases/tag/v1.{n}.0",
+                "body": f"notes {n}",
+                "assets": [{
+                    "name": "ttf.levipack",
+                    "browser_download_url": f"https://github.com/dev/ttf/releases/download/v1.{n}.0/ttf.levipack",
+                    "digest": "sha256:" + "a" * 64,
+                }],
+            })
+        text_map = {}
+        if fallback_manifest:
+            text_map["https://raw.githubusercontent.com/dev/ttf/main/levimod.json"] = json.dumps({
+                "schema_version": 1, "id": "ttf", "version": f"1.{releases}.0",
+                "minecraft_versions": mc,
+                "info": {"name": "TTF", "author": "Dev", "description": "Fallback manifest mod."},
+            })
+        if tag_manifest:
+            for n in range(releases, 0, -1):
+                text_map[f"https://raw.githubusercontent.com/dev/ttf/v1.{n}.0/levimod.json"] = json.dumps({
+                    "schema_version": 1, "id": "ttf", "version": f"1.{n}.0",
+                    "minecraft_versions": mc,
+                    "info": {"name": "TTF", "author": "Dev", "description": "Tag manifest mod."},
+                })
+        return mod_json, FakeHttpClient(json_map={releases_url: rels}, text_map=text_map)
+
+    def test_fallback_derived_release_is_not_cached_after_it_ages_out(self):
+        """A release built from a mutable branch fallback must not freeze that metadata."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake1 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=False, releases=1)
+            mod1, rep1, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake1,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod1)
+            self.assertEqual(mod1["releases"][0]["_manifest_ref"], "main")
+            self.assertEqual(mod1["releases"][0]["minecraft_versions"], ["1.26.45.1"])
+
+            # v1.2.0 appears, so v1.1.0 becomes idx 1 and the fallback manifest changes.
+            mod_json2, fake2 = self._ttf_fixture(tmp, ["1.26.50.2"], tag_manifest=False, releases=2)
+            mod2, rep2, _ = build_catalog.process_single_mod(
+                mod_json2, {"ttf": mod1}, fake2,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            by_version = {r["version"]: r for r in mod2["releases"]}
+            # The aged-out release is either refreshed from the branch or dropped;
+            # what it must never do is keep the compatibility list it was built with.
+            if "1.1.0" in by_version:
+                self.assertEqual(by_version["1.1.0"]["minecraft_versions"], ["1.26.50.2"])
+            self.assertNotIn(
+                ["1.26.45.1"],
+                [r["minecraft_versions"] for r in mod2["releases"]],
+                "an aged-out release kept the fallback metadata it was built with",
+            )
+
+    def test_tag_manifest_release_is_still_reused(self):
+        """A release whose metadata came from its own tag keeps the cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake1 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            mod1, rep1, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake1,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertIsNotNone(mod1)
+            self.assertEqual(mod1["releases"][0]["_manifest_ref"], "v1.2.0")
+            self.assertEqual(mod1["releases"][1]["_manifest_ref"], "v1.1.0")
+
+            mod_json2, fake2 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            mod2, rep2, _ = build_catalog.process_single_mod(
+                mod_json2, {"ttf": mod1}, fake2,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertEqual(rep2.status, "cached")
+            self.assertEqual(len(mod2["releases"]), 2)
+
+    def test_release_transitions_from_fallback_to_tag_manifest(self):
+        """Once a tag manifest appears, the release stops relying on the branch copy."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake1 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=False, releases=1)
+            mod1, _, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake1,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            self.assertEqual(mod1["releases"][0]["_manifest_ref"], "main")
+
+            mod_json2, fake2 = self._ttf_fixture(tmp, ["1.26.60.1"], tag_manifest=True, releases=2)
+            mod2, _, _ = build_catalog.process_single_mod(
+                mod_json2, {"ttf": mod1}, fake2,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, run_clamav=False, require_clamav=False, require_pillow=False,
+            )
+            by_version = {r["version"]: r for r in mod2["releases"]}
+            self.assertEqual(by_version["1.1.0"]["_manifest_ref"], "v1.1.0")
+            self.assertEqual(by_version["1.1.0"]["minecraft_versions"], ["1.26.60.1"])
+
     def test_rejected_icon_sets_warn_when_validate_icons_off(self):
         with tempfile.TemporaryDirectory() as tmp:
             mod_dir = Path(tmp) / "badicon"

@@ -1379,7 +1379,18 @@ def load_github_mod(
         # compatibility list after the manifest changes -- the one field that can
         # make a native mod load on the wrong Minecraft version. Those modes need
         # no per-release fetch either, so the cache saves nothing there.
-        if manifest_mode == "tag_then_fallback" and idx > 0 and cached_rel is not None:
+        # A cached entry is only reusable when its metadata came from the same
+        # immutable tag. In tag_then_fallback a release with no levimod.json of
+        # its own borrows one from a mutable branch ref; once a newer release
+        # arrives that release becomes idx > 0 and would otherwise be cached with
+        # metadata read from a branch that has since changed.
+        reusable = (
+            manifest_mode == "tag_then_fallback"
+            and idx > 0
+            and cached_rel is not None
+            and cached_rel.get("_manifest_ref") == tag
+        )
+        if reusable:
             preliminary_assets = collect_release_assets(
                 effective_repository, release, {}, registration, override_mode, source, prev_sha_map
             )
@@ -1413,8 +1424,18 @@ def load_github_mod(
                     retry_log=notes_out,
                 )
             except ResourceNotFound:
-                if idx == 0 and fallback_refs:
-                    for ref in fallback_refs:
+                # A release that has no manifest of its own may have been produced
+                # from a branch fallback in an earlier build. Re-read that same ref
+                # so its metadata is refreshed rather than silently frozen; if the
+                # ref no longer describes this tag, the release is dropped, which is
+                # what branch_only exists to avoid in the first place.
+                refs_to_try = list(fallback_refs) if idx == 0 and fallback_refs else []
+                if not refs_to_try and cached_rel is not None:
+                    previous_ref = cached_rel.get("_manifest_ref")
+                    if isinstance(previous_ref, str) and previous_ref and previous_ref != tag:
+                        refs_to_try = [previous_ref]
+                if refs_to_try:
+                    for ref in refs_to_try:
                         fb_src = f"{effective_repository}@{ref}/{metadata_path}"
                         try:
                             manifest = _load_remote_manifest(
@@ -1479,6 +1500,7 @@ def load_github_mod(
         )
         entry: dict[str, Any] = {
             "version": manifest_version,
+            "_manifest_ref": manifest_ref,
             "minecraft_versions": minecraft_versions,
             "download_type": "direct",
             "assets": assets,
