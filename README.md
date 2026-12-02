@@ -15,6 +15,7 @@ Discord developers can publish releases and updates using `[LeviMod]` messages i
 | [`mod.json` reference](docs/mod-json.md) | All registration fields, `override_mode`, `manifest_mode`, and provider examples |
 | [`levimod.json` reference](docs/levimod-json.md) | Upstream manifest fields, `release_assets`, inline `releases[]`, and `sha256` rules |
 | [Icons, catalog output & CI](docs/icons-catalog-and-ci.md) | Allowed icon formats, normalization, additive `catalog.json` fields, artifacts, and workflows |
+| [Changelog](CHANGELOG.md) | Catalog format versions, what each release added, and how that maps to `schema_version` |
 
 Each mod carries `summary` for the mod card, `description` for the full explanation, and a `changelog` per release. Set `info.summary` and a top-level `changelog` in the manifest to control them; when `summary` is absent the hub derives one from `description`. URL registrations can keep immutable snapshots in `metadata_urls`, newest first, so closely spaced updates preserve release history.
 
