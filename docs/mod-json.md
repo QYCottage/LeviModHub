@@ -41,9 +41,9 @@ Only `id` is required for every provider; each provider section below lists just
 
 ```json
 {
-  "id": "anviluncapped",
+  "id": "your-mod-id",
   "provider": "github",
-  "repository": "TANGY009/AnvilUncapped",
+  "repository": "owner/your-mod",
   "metadata_path": "levimod.json",
   "bootstrap_ref": "main",
   "manifest_mode": "branch_only",
@@ -114,62 +114,69 @@ Only `id` is required for every provider; each provider section below lists just
 
 ## 4. Overriding a single release
 
-Some tags were cut before the mod had a `levimod.json`, or declare compatibility
-that exists only in the release notes. `release_overrides` states it once, by
-version, without changing the default for everything else:
+Some tags were cut before the mod had a `levimod.json`, or the compatibility they
+support exists only in the release notes. `release_overrides` states it by
+version, and every other release keeps whatever the manifest or the mod-level
+default says.
 
 ```json
 {
-  "id": "anarchyarray",
+  "id": "your-mod-id",
   "provider": "github",
-  "repository": "TANGY009/AnarchyArray",
-  "manifest_mode": "branch_only",
-  "override_mode": "override",
-  "release_assets": { "include": ["*.levipack", "*.so"] },
-  "release_overrides": {
-    "1.0.4": { "minecraft_versions": ["1.26.40", "1.26.45"] },
-    "1.0.3": { "minecraft_versions": ["1.26.40", "1.26.45"] }
-  }
-}
-```
-
-- Keys are the **catalog version** — the tag with `tag_prefix` removed, not the tag itself.
-- A release with an override takes those fields; every other release keeps the
-  manifest or mod-level default.
-- `minecraft_versions` in an override also makes a tag usable when its own
-  `levimod.json` is missing, provided `info` comes from somewhere (`branch_only`,
-  or an `info` block here).
-- `assets` names the files to take from that release, bypassing `release_assets`
-  for it alone. Use it when the mod's rules exclude an old file — a `.so` from
-  before the project switched to `.levipack` — without widening the rule for
-  every other release.
-- Supported fields: `minecraft_versions`, `changelog`, `min_launcher_version`,
-  `prerelease`, `assets`.
-- A key that matches no release produces a warning, so a typo does not sit silent.
-
-`assets` is what reaches a file the mod's own rules exclude, and it does so for
-one release. Widening `release_assets` instead — `override_mode: "override"` with
-a broader `include` — applies to every release that matches, so in `branch_only`
-the old ones then carry the shared manifest's compatibility list, which is a claim
-nobody made. Prefer `assets`:
-
-```json
-{
-  "id": "anarchyarray",
-  "provider": "github",
-  "repository": "TANGY009/AnarchyArray",
-  "manifest_mode": "branch_only",
+  "repository": "owner/your-mod",
   "release_overrides": {
     "1.0.4": {
-      "minecraft_versions": ["1.26.40", "1.26.41", "1.26.42", "1.26.43", "1.26.44", "1.26.45"],
-      "assets": ["libAnarchyArray.so"]
+      "minecraft_versions": ["1.26.40", "1.26.45"],
+      "changelog": "Rebuilt against 26.40 - 26.45."
     }
   }
 }
 ```
 
-That publishes v1.0.4 with the range its release notes state, and leaves
-v1.0.0–v1.0.3 out because nothing describes them.
+### What each field does
+
+| Field | Effect |
+| --- | --- |
+| `minecraft_versions` | Replaces the compatibility list for this release. Also makes a tag usable when its own `levimod.json` is missing, provided `info` comes from somewhere — `branch_only`, or an `info` block here. |
+| `changelog` | Replaces the release notes preview. |
+| `min_launcher_version` | Sets the client version gate for this release. |
+| `prerelease` | Marks the release as a prerelease, so it only appears when the mod sets `include_prereleases`. |
+| `assets` | Names the files to take from this release. See below. |
+
+### Rules
+
+- Keys are the **catalog version** — the tag with `tag_prefix` removed, not the
+  tag itself. `v1.0.4` with the default prefix is the key `1.0.4`.
+- An override applies to that version only. There is no wildcard.
+- A key that matches no release produces a warning, so a typo does not sit silent.
+- Unknown fields are rejected, not ignored.
+
+### Reaching a file the mod's rules exclude
+
+A project that moved from `.so` to `.levipack` often has its old files filtered
+out by its own `release_assets.include`. `assets` names them for one release:
+
+```json
+{
+  "id": "your-mod-id",
+  "provider": "github",
+  "repository": "owner/your-mod",
+  "manifest_mode": "branch_only",
+  "release_overrides": {
+    "1.0.4": {
+      "minecraft_versions": ["1.26.40", "1.26.41", "1.26.42", "1.26.43", "1.26.44", "1.26.45"],
+      "assets": ["libYourMod.so"]
+    }
+  }
+}
+```
+
+That publishes 1.0.4 with the range it actually supports, and leaves the older
+releases out because nothing describes them.
+
+Do **not** widen `release_assets` instead. That rule is per mod, so a broader
+`include` admits every release that matches, and under `branch_only` those pick up
+the shared manifest's compatibility list — a claim nobody made.
 
 ## 5. `provider: "static"` fields
 
