@@ -1112,6 +1112,24 @@ def _load_remote_manifest(
     return data
 
 
+def _asset_identity(asset: dict[str, Any]) -> tuple[Any, ...]:
+    """Everything about an asset that a registration change can alter."""
+    return (
+        asset.get("name"),
+        asset.get("download_url"),
+        asset.get("label"),
+        asset.get("abi"),
+        asset.get("size"),
+        asset.get("sha256"),
+    )
+
+
+def _assets_match(cached: list[dict[str, Any]], fresh: list[dict[str, Any]]) -> bool:
+    if len(cached) != len(fresh):
+        return False
+    return [_asset_identity(a) for a in cached] == [_asset_identity(a) for a in fresh]
+
+
 def _build_cached_release_index(previous_mod: Optional[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
     if not isinstance(previous_mod, dict):
         return {}
@@ -1260,16 +1278,17 @@ def load_github_mod(
         published_at = (release.get("published_at") or release.get("created_at")).strip()
 
         cached_rel = cached_index.get((expected_version, published_at))
-        if idx > 0 and cached_rel is not None:
+        # Reuse is only sound when the manifest came from the tag. In branch_only
+        # and mod_json_only a single shared manifest supplies minecraft_versions
+        # for every release, so a cached entry would keep the previous
+        # compatibility list after the manifest changes -- the one field that can
+        # make a native mod load on the wrong Minecraft version. Those modes need
+        # no per-release fetch either, so the cache saves nothing there.
+        if manifest_mode == "tag_then_fallback" and idx > 0 and cached_rel is not None:
             preliminary_assets = collect_release_assets(
                 effective_repository, release, {}, registration, override_mode, source, prev_sha_map
             )
-            cached_assets = cached_rel.get("assets") or []
-            if (
-                len(cached_assets) == len(preliminary_assets)
-                and [(a.get("name"), a.get("download_url")) for a in cached_assets]
-                == [(a["name"], a["download_url"]) for a in preliminary_assets]
-            ):
+            if _assets_match(cached_rel.get("assets") or [], preliminary_assets):
                 used_cache = True
                 reused = dict(cached_rel)
                 reused["changelog"] = normalize_changelog(reused.get("changelog"), source)

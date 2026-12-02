@@ -757,6 +757,86 @@ class CatalogBuilderTests(unittest.TestCase):
             self.assertEqual(rep.status, "warn")
             self.assertTrue(rep.warnings)
 
+    def test_branch_only_manifest_change_refreshes_older_releases(self):
+        """A shared manifest change must reach every release, not just the newest."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "sharedmanifest"
+            mod_dir.mkdir()
+            mod_json = mod_dir / "mod.json"
+            mod_json.write_text(
+                json.dumps({
+                    "id": "sharedmanifest",
+                    "provider": "github",
+                    "repository": "dev/sharedmanifest",
+                    "manifest_mode": "branch_only",
+                    "fallback_refs": ["main"],
+                }) + "\n",
+                encoding="utf-8",
+            )
+            releases_url = "https://api.github.com/repos/dev/sharedmanifest/releases?per_page=20"
+            manifest_url = "https://raw.githubusercontent.com/dev/sharedmanifest/main/levimod.json"
+
+            def _releases():
+                return [
+                    {
+                        "tag_name": "v2.0.0",
+                        "published_at": "2026-11-01T00:00:00Z",
+                        "html_url": "https://github.com/dev/sharedmanifest/releases/tag/v2.0.0",
+                        "body": "two",
+                        "assets": [{"name": "sm.levipack", "browser_download_url":
+                                    "https://github.com/dev/sharedmanifest/releases/download/v2.0.0/sm.levipack"}],
+                    },
+                    {
+                        "tag_name": "v1.0.0",
+                        "published_at": "2026-10-01T00:00:00Z",
+                        "html_url": "https://github.com/dev/sharedmanifest/releases/tag/v1.0.0",
+                        "body": "one",
+                        "assets": [{"name": "sm.levipack", "browser_download_url":
+                                    "https://github.com/dev/sharedmanifest/releases/download/v1.0.0/sm.levipack"}],
+                    },
+                ]
+
+            def _manifest(mc):
+                return json.dumps({
+                    "schema_version": 1,
+                    "id": "sharedmanifest",
+                    "version": "1.0.0",
+                    "minecraft_versions": mc,
+                    "info": {"name": "Shared", "author": "Dev", "description": "Shared manifest mod."},
+                })
+
+            def _build(mc, previous):
+                fake = FakeHttpClient(
+                    json_map={releases_url: _releases()},
+                    text_map={manifest_url: _manifest(mc)},
+                )
+                return build_catalog.process_single_mod(
+                    mod_json,
+                    previous,
+                    fake,
+                    hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                    hub_pages_base="https://me.github.io/LeviModHub",
+                    strict=False,
+                    reuse_immutable=True,
+                    validate_icons=False,
+                    normalize_icons=False,
+                    run_clamav=False,
+                    require_clamav=False,
+                    require_pillow=False,
+                )
+
+            mod, rep, _ = _build(["1.26.45.1"], {})
+            self.assertIsNotNone(mod)
+            first = {r["version"]: r["minecraft_versions"] for r in mod["releases"]}
+            self.assertEqual(first["1.0.0"], ["1.26.45.1"])
+
+            mod2, rep2, _ = _build(["1.26.50.2"], {"sharedmanifest": mod})
+            self.assertIsNotNone(mod2)
+            second = {r["version"]: r["minecraft_versions"] for r in mod2["releases"]}
+            self.assertEqual(second["2.0.0"], ["1.26.50.2"])
+            self.assertEqual(second["1.0.0"], ["1.26.50.2"],
+                             "older release kept stale compatibility metadata")
+
     def test_sweep_updates_latest_version_and_updated_at_when_newest_dropped(self):
         mods = [
             {
