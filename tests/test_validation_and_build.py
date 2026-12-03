@@ -928,6 +928,72 @@ class CatalogBuilderTests(unittest.TestCase):
             tag_fetch = "https://raw.githubusercontent.com/dev/ttf/v1.1.0/levimod.json"
             self.assertNotIn(tag_fetch, fake2.requested_urls)
 
+    def test_meta_json_is_minified_like_the_catalog(self):
+        """Every published file is minified; meta.json used to be the exception."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "dist"
+            args = build_catalog.parse_args(["--output-dir", str(out)])
+            build_catalog._write_outputs(args, [], {}, None, {})
+            raw = (out / "meta.json").read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw.strip(), "meta.json is still pretty-printed")
+            self.assertNotIn(": ", raw, "meta.json still has spaces after keys")
+            self.assertTrue(raw.startswith('{"schema_version":2'), raw[:40])
+
+    def test_verified_cache_drops_urls_no_release_references(self):
+        """A link that left with a removed mod must not stay in verified.json forever."""
+        mods = [{
+            "id": "keep",
+            "releases": [{
+                "version": "1.0.0",
+                "published_at": "2026-01-01T00:00:00Z",
+                "download_type": "direct",
+                "assets": [{"name": "a.so", "download_url": "https://example.com/live.so"}],
+            }],
+        }]
+        verified = {
+            "https://example.com/live.so": "2026-01-01T00:00:00Z",
+            "https://example.com/gone.so": "2026-01-01T00:00:00Z",
+        }
+        fake = FakeHttpClient(head_map={
+            "https://example.com/live.so": (200, ""),
+        })
+        survivors, updated = build_catalog.sweep_dead_links(mods, {}, fake, verified)
+        self.assertIn("https://example.com/live.so", updated)
+        self.assertNotIn(
+            "https://example.com/gone.so",
+            updated,
+            "a URL no release references was kept in the verified cache",
+        )
+
+    def test_transient_icon_failure_keeps_the_previous_icon(self):
+        """A 5xx or timeout must not drop an icon the hub already serves."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "flaky"
+            mod_dir.mkdir()
+            mod = {"id": "flaky", "icon_url": "https://example.com/icon.png"}
+            previous = {
+                "icon_url": "https://me.github.io/LeviModHub/icons/abc.webp",
+                "icon_sha256": "a" * 64,
+            }
+            report = build_catalog.ModReport("flaky", mod_dir / "mod.json")
+            from unittest import mock
+            with mock.patch.object(
+                build_catalog,
+                "validate_icon_url",
+                return_value=build_catalog.IconValidationResult(
+                    source="x", ok=False, errors=["HTTP 503 fetching icon"], transient=True
+                ),
+            ):
+                build_catalog._process_mod_icon(
+                    mod, mod_dir / "mod.json", report,
+                    strict=False, validate_icons=True, normalize_icons=False,
+                    icon_normalize_mode="webp-lossless", icons_staging_dir=None,
+                    hub_pages_base="https://me.github.io/LeviModHub",
+                    previous_mod=previous, icon_cache=None, require_pillow=False,
+                )
+            self.assertEqual(mod.get("icon_url"), previous["icon_url"])
+            self.assertEqual(mod.get("icon_sha256"), previous["icon_sha256"])
+
     def test_carried_forward_release_still_takes_its_override(self):
         """An override must apply to a release the build did not rebuild.
 

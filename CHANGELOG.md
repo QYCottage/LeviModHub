@@ -87,7 +87,9 @@ predate this release but were never given a version of their own:
   text stays in the manifest.
 - `changelog` is a **500-character** preview per release. `changelog_url` carries
   the full notes and is set for every release that has a release page.
-- `icon_url` points at a hub-hosted file rather than the upstream one. Every icon
+- `meta.json` is minified, like `catalog.json` and `verified.json`. `--pretty` still indents all three.
+- `verified.json` holds only URLs the catalog still references, so a link that left with a removed mod or a pruned release drops out of it.
+- `icon_url` points at a hub-hosted file rather than the upstream one. A rejected icon is removed from the mod; when the failure is transient (`5xx`, `429`, timeout) the previously published icon is kept instead. Every icon
   is decoded to pixels and re-encoded, which drops all metadata — EXIF, ICC, XMP,
   PNG text chunks — so only the pixels reach the catalog. The file is named by its
   content hash, so mods sharing an icon share one file and one URL.

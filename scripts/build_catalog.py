@@ -2394,6 +2394,18 @@ def _process_mod_icon(
         # here would publish the very file that failed the check.
         mod.pop("icon_url", None)
         mod.pop("icon_sha256", None)
+        if getattr(icon_res, "transient", False) and isinstance(previous_mod, dict):
+            # A timeout or a 5xx is not a verdict on the icon. Keep the file the
+            # hub already serves rather than dropping a good icon over a blip.
+            previous_icon = previous_mod.get("icon_url")
+            if isinstance(previous_icon, str) and previous_icon.startswith(hub_pages_base):
+                mod["icon_url"] = previous_icon
+                if isinstance(previous_mod.get("icon_sha256"), str):
+                    mod["icon_sha256"] = previous_mod["icon_sha256"]
+                report.icon_summary = f"{reason} (kept the previously published icon)"
+                report.warnings.append(
+                    "Icon fetch failed for a reason that may not repeat; kept the previous icon"
+                )
         if severity("icon_structural", icon_strict) == "fail":
             report.errors.extend(icon_res.errors)
             report.status = "error"
@@ -2564,7 +2576,28 @@ def sweep_dead_links(
             rep.releases_count = 0
             rep.warnings.append("All releases returned 404/410; omitted from catalog")
 
-    print(f"Link sweep: {len(to_check)} checked, {len(dead_urls)} dead, {len(updated_verified)} verified in total")
+    # Keep only URLs the catalogue still references. Dead links are already gone;
+    # this also drops the ones that left with a removed mod or a pruned release,
+    # which otherwise accumulate for the life of the repository.
+    live_urls: set[str] = set()
+    for mod in surviving_mods:
+        for rel in mod.get("releases") or []:
+            if rel.get("download_type") == "direct":
+                live_urls.update(
+                    a["download_url"]
+                    for a in (rel.get("assets") or [])
+                    if isinstance(a.get("download_url"), str)
+                )
+            elif isinstance(rel.get("download_url"), str):
+                live_urls.add(rel["download_url"])
+    dropped_entries = len(updated_verified) - len(set(updated_verified) & live_urls)
+    updated_verified = {u: ts for u, ts in updated_verified.items() if u in live_urls}
+
+    print(
+        f"Link sweep: {len(to_check)} checked, {len(dead_urls)} dead, "
+        f"{len(updated_verified)} verified in total"
+        + (f", {dropped_entries} stale entr(ies) dropped" if dropped_entries else "")
+    )
     return surviving_mods, updated_verified
 
 
@@ -3063,21 +3096,22 @@ def _write_outputs(
             shutil.rmtree(final_icons_dir)
         os.replace(staging_icons_dir, final_icons_dir)
 
-    _atomic_write_text(
-        args.output_dir / "meta.json",
-        json.dumps(
-            {
-                "schema_version": 2,
-                "generated_at": generated_at,
-                "mod_count": len(mods),
-                "sha256": new_digest,
-                "changed": changed,
-                "size_bytes": catalog_size,
-            },
-            indent=2,
-        )
-        + "\n",
+    meta_payload = {
+        "schema_version": 2,
+        "generated_at": generated_at,
+        "mod_count": len(mods),
+        "sha256": new_digest,
+        "changed": changed,
+        "size_bytes": catalog_size,
+    }
+    # Every published file is minified unless --pretty asks otherwise. meta.json
+    # was the odd one out, and it is the file a client polls most often.
+    meta_serialized = (
+        json.dumps(meta_payload, indent=2, ensure_ascii=False) + "\n"
+        if args.pretty
+        else json.dumps(meta_payload, separators=(",", ":"), ensure_ascii=False)
     )
+    _atomic_write_text(args.output_dir / "meta.json", meta_serialized)
     if args.sweep_links:
         _atomic_write_text(
             args.output_dir / "verified.json",

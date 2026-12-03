@@ -78,6 +78,10 @@ class IconValidationResult:
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     raw_bytes: Optional[bytes] = field(default=None, repr=False)
+    # True when the check failed for a reason that may not repeat: a timeout, a
+    # dropped connection, a 5xx. A caller can keep the previous icon instead of
+    # dropping it over a blip.
+    transient: bool = False
 
     def add_error(self, message: str) -> None:
         self.ok = False
@@ -699,11 +703,19 @@ def validate_icon_url(
     except HTTPError as error:
         res = IconValidationResult(source=url)
         res.add_error(f"HTTP {error.code} fetching icon")
+        # 5xx and 429 are the server's problem, not the icon's; 404 and 403 mean
+        # the file really is gone or blocked.
+        res.transient = error.code >= 500 or error.code == 429
         return res
-    except (URLError, TimeoutError, OSError, ValueError) as error:
+    except (URLError, TimeoutError, OSError) as error:
         res = IconValidationResult(source=url)
         reason = getattr(error, "reason", error)
         res.add_error(f"Network error fetching icon: {reason}")
+        res.transient = True
+        return res
+    except ValueError as error:
+        res = IconValidationResult(source=url)
+        res.add_error(f"Network error fetching icon: {error}")
         return res
 
     ext = Path(parsed.path).suffix.lower()
