@@ -423,6 +423,74 @@ def dhash_distance(hex_a: str, hex_b: str) -> int:
     return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
 
 
+def _has_visible_alpha(img: "Image.Image") -> bool:
+    """True when any pixel is not fully opaque."""
+    alpha = img.getchannel("A")
+    return alpha.getextrema()[0] < 255
+
+
+# Highest quality first: the first one that fits the cap is the one we keep.
+_LOSSY_QUALITY_LADDER = (95, 92, 90, 88, 85, 82, 80, 77, 75, 72, 70, 65, 60, 55, 50)
+_DOWNSCALE_FLOOR = 256
+
+
+def _encode_webp_within_cap(
+    img: "Image.Image",
+    cap: int,
+    *,
+    allow_lossless: bool,
+) -> tuple[bytes, str, int, int]:
+    """Encode to WebP at the best quality that fits under ``cap`` bytes.
+
+    Lossless is tried first when allowed. After that the encoder walks quality
+    down from 95 and stops at the first size that fits, so the result is the
+    highest quality the cap permits rather than a fixed guess. If even the lowest
+    quality is too large, the image is scaled down and retried, which loses less
+    than dropping the quality further.
+
+    Returns (bytes, note, width, height).
+    """
+    if allow_lossless:
+        out = io.BytesIO()
+        img.save(out, format="WEBP", lossless=True, method=6)
+        data = out.getvalue()
+        if len(data) <= cap:
+            return data, "", img.size[0], img.size[1]
+
+    for quality in _LOSSY_QUALITY_LADDER:
+        out = io.BytesIO()
+        img.save(out, format="WEBP", quality=quality, method=6)
+        data = out.getvalue()
+        if len(data) <= cap:
+            note = "" if allow_lossless else ""
+            if allow_lossless:
+                note = f"lossless exceeded the cap; saved lossy WebP at quality {quality}"
+            return data, note, img.size[0], img.size[1]
+
+    current = img
+    while max(current.size) > _DOWNSCALE_FLOOR:
+        current = current.resize(
+            (max(1, int(current.size[0] * 0.85)), max(1, int(current.size[1] * 0.85))),
+            Image.Resampling.LANCZOS,
+        )
+        for quality in (80, 70, 60, 50):
+            out = io.BytesIO()
+            current.save(out, format="WEBP", quality=quality, method=6)
+            data = out.getvalue()
+            if len(data) <= cap:
+                return (
+                    data,
+                    f"scaled down to {current.size[0]}x{current.size[1]} and saved lossy WebP "
+                    f"at quality {quality} to fit the cap",
+                    current.size[0],
+                    current.size[1],
+                )
+
+    raise IconOutputTooLarge(
+        f"Normalized icon size exceeds the output cap of {cap} bytes even at the lowest quality"
+    )
+
+
 def normalize_icon_bytes(
     data: bytes,
     *,
@@ -466,6 +534,9 @@ def normalize_icon_bytes(
                 if img.mode not in ("RGB", "RGBA"):
                     has_alpha = "A" in img.getbands() or "transparency" in img.info
                     img = img.convert("RGBA" if has_alpha else "RGB")
+                if img.mode == "RGBA" and not _has_visible_alpha(img):
+                    # An opaque alpha channel costs bytes and buys nothing.
+                    img = img.convert("RGB")
                 if max(img.size) > limit_dim:
                     img.thumbnail((limit_dim, limit_dim), Image.Resampling.LANCZOS)
                 width, height = img.size
@@ -475,27 +546,30 @@ def normalize_icon_bytes(
                 # EXIF, no ICC profile, no PNG text chunks, no XMP.
                 img = Image.frombytes(img.mode, img.size, img.tobytes())
 
-                out = io.BytesIO()
                 if preserve:
+                    out = io.BytesIO()
                     save_format = {"jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}[fmt]
                     save_kwargs = {"optimize": True} if save_format in ("PNG", "JPEG") else {"method": 6}
                     img.save(out, format=save_format, **save_kwargs)
                     ext = "jpg" if fmt == "jpeg" else fmt
-                elif mode == "webp-lossless":
-                    img.save(out, format="WEBP", lossless=True, method=6)
-                    ext, fmt = "webp", "webp"
                 else:
-                    img.save(out, format="WEBP", quality=90, method=6)
+                    encoded, ladder_note, width, height = _encode_webp_within_cap(
+                        img,
+                        output_max_bytes,
+                        allow_lossless=(mode == "webp-lossless"),
+                    )
+                    note = "; ".join(part for part in (note, ladder_note) if part)
                     ext, fmt = "webp", "webp"
         finally:
             Image.MAX_IMAGE_PIXELS = previous_limit
 
-    encoded = out.getvalue()
-    cap = DEFAULT_PRESERVE_MAX_BYTES if preserve else output_max_bytes
-    if len(encoded) > cap:
-        raise IconOutputTooLarge(
-            f"Normalized icon size {len(encoded)} bytes exceeds output cap of {cap} bytes"
-        )
+    if preserve:
+        encoded = out.getvalue()
+        cap = DEFAULT_PRESERVE_MAX_BYTES
+        if len(encoded) > cap:
+            raise IconOutputTooLarge(
+                f"Normalized icon size {len(encoded)} bytes exceeds output cap of {cap} bytes"
+            )
     return NormalizedIcon(
         data=encoded,
         ext=ext,

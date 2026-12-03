@@ -2282,26 +2282,17 @@ def _normalize_icon_with_fallback(
     mode: str,
     icon_cache: Optional["IconNormCache"],
 ) -> tuple[Any, bool, Optional[str]]:
-    """Encode the icon, degrading lossless to lossy when lossless will not fit.
+    """Encode the icon and report how it was fitted under the output cap.
 
-    A photographic icon can exceed the output cap at 512px even though the same
-    pixels fit comfortably as lossy WebP, and keeping the untouched original is
-    the worst of the three options. Returns (normalized, cache_hit, note).
+    The quality ladder lives in normalize_icon_bytes, so this only adds the cache
+    and surfaces the note it returns. Returns (normalized, cache_hit, note).
     """
 
-    def _encode(chosen_mode: str):
-        if icon_cache is not None:
-            return icon_cache.get_or_normalize(raw_bytes, chosen_mode)
-        return normalize_icon_bytes(raw_bytes, mode=chosen_mode), False
-
-    try:
-        norm, hit = _encode(mode)
-        return norm, hit, None
-    except IconOutputTooLarge:
-        if mode != "webp-lossless":
-            raise
-    norm, hit = _encode("webp-lossy")
-    return norm, hit, "lossless icon exceeded the output cap; saved lossy WebP instead"
+    if icon_cache is not None:
+        norm, hit = icon_cache.get_or_normalize(raw_bytes, mode)
+    else:
+        norm, hit = normalize_icon_bytes(raw_bytes, mode=mode), False
+    return norm, hit, (getattr(norm, "note", "") or None)
 
 
 def _process_mod_icon(

@@ -177,7 +177,8 @@ class IconValidatorTests(unittest.TestCase):
         self.assertEqual(pres.fmt, "png")
         self.assertEqual(pres.data[:8], b"\x89PNG\r\n\x1a\n")
         with Image.open(io.BytesIO(pres.data)) as got, Image.open(io.BytesIO(small_png)) as want:
-            self.assertEqual(got.tobytes(), want.tobytes())
+            self.assertEqual(got.convert("RGB").tobytes(), want.convert("RGB").tobytes())
+            self.assertEqual(got.mode, "RGB", "an opaque alpha channel is dropped")
         # An oversized source is resized rather than rejected: preserve keeps the
         # container, not the resolution.
         big = icon_validator.normalize_icon_bytes(raw, mode="preserve")
@@ -1730,7 +1731,7 @@ class CatalogBuilderTests(unittest.TestCase):
             stored = (staging / icon_file).read_bytes()
             self.assertEqual(stored[:8], b"\x89PNG\r\n\x1a\n", "preserve keeps the PNG container")
             with Image.open(io.BytesIO(stored)) as got, Image.open(io.BytesIO(orig_png)) as want:
-                self.assertEqual(got.tobytes(), want.tobytes())
+                self.assertEqual(got.convert("RGB").tobytes(), want.convert("RGB").tobytes())
 
 
 if __name__ == "__main__":
