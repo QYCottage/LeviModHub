@@ -928,6 +928,85 @@ class CatalogBuilderTests(unittest.TestCase):
             tag_fetch = "https://raw.githubusercontent.com/dev/ttf/v1.1.0/levimod.json"
             self.assertNotIn(tag_fetch, fake2.requested_urls)
 
+    def test_carried_forward_release_still_takes_its_override(self):
+        """An override must apply to a release the build did not rebuild.
+
+        The second pass carries v1.1.0 forward from the previous catalog instead of
+        fetching it. Without re-applying the override, the old compatibility list
+        stays published and the override silently does nothing.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_json, fake1 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            mod1, _, _ = build_catalog.process_single_mod(
+                mod_json, {}, fake1,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, require_pillow=False,
+            )
+            self.assertEqual(
+                {r["version"]: r["minecraft_versions"] for r in mod1["releases"]}["1.1.0"],
+                ["1.26.45.1"],
+            )
+
+            # The maintainer now states 1.1.0's range by hand.
+            data = json.loads(mod_json.read_text(encoding="utf-8"))
+            data["release_overrides"] = {"1.1.0": {"minecraft_versions": ["1.26.40"]}}
+            mod_json.write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+            mod_json2, fake2 = self._ttf_fixture(tmp, ["1.26.45.1"], tag_manifest=True, releases=2)
+            mod_json2.write_text(json.dumps(data) + "\n", encoding="utf-8")
+            mod2, rep2, _ = build_catalog.process_single_mod(
+                mod_json2, {"ttf": mod1}, fake2,
+                hub_raw_base="https://raw.githubusercontent.com/me/LeviModHub/main",
+                hub_pages_base="https://me.github.io/LeviModHub",
+                strict=False, reuse_immutable=True, validate_icons=False,
+                normalize_icons=False, require_pillow=False,
+            )
+            by_version = {r["version"]: r for r in mod2["releases"]}
+            self.assertTrue(any("carried" in n for n in rep2.notes), "expected a carry-forward")
+            self.assertEqual(
+                by_version["1.1.0"]["minecraft_versions"],
+                ["1.26.40"],
+                "a carried-forward release kept the value it was cached with",
+            )
+            self.assertFalse(
+                [w for w in rep2.warnings if "matched no release" in w],
+                "an override that did apply must not be reported as unmatched",
+            )
+
+    def test_rejected_icon_is_omitted_not_passed_through(self):
+        """A rejected icon must not leave the author's URL in the catalog."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "bad"
+            mod_dir.mkdir()
+            (mod_dir / "icon.png").write_bytes(
+                b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+            )
+            mod = {
+                "id": "bad",
+                "icon_url": "https://raw.githubusercontent.com/dev/bad/main/icon.png",
+            }
+            report = build_catalog.ModReport("bad", mod_dir / "mod.json")
+            build_catalog._process_mod_icon(
+                mod,
+                mod_dir / "mod.json",
+                report,
+                strict=False,
+                validate_icons=True,
+                normalize_icons=False,
+                icon_normalize_mode="webp-lossless",
+                icons_staging_dir=None,
+                hub_pages_base="https://me.github.io/LeviModHub",
+                previous_mod=None,
+                icon_cache=None,
+                require_pillow=False,
+            )
+            self.assertIn("rejected", report.icon_summary)
+            self.assertNotIn(
+                "icon_url", mod, "a rejected icon was passed through to the catalog"
+            )
+
     def test_release_transitions_from_fallback_to_tag_manifest(self):
         """Once a tag manifest appears, the release stops relying on the branch copy."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -743,6 +743,32 @@ _RELEASE_OVERRIDE_FIELDS = (
 )
 
 
+def _apply_override_to_entry(entry: dict[str, Any], override: dict[str, Any]) -> bool:
+    """Re-apply a release override to an entry taken from the cache or carried forward.
+
+    A cached entry was built by an earlier run, possibly before the override
+    existed or with a different one. Without this the override silently did
+    nothing for any release the build did not rebuild, and the old value stayed
+    published. Returns True when the entry changed.
+    """
+    changed = False
+    for key, value in override.items():
+        if key == "assets":
+            continue
+        if entry.get(key) != value:
+            entry[key] = value
+            changed = True
+
+    names = override.get("assets")
+    if names:
+        current = entry.get("assets") or []
+        kept = [asset for asset in current if asset.get("name") in names]
+        if kept and len(kept) != len(current):
+            entry["assets"] = kept
+            changed = True
+    return changed
+
+
 def extract_release_overrides(registration: dict[str, Any], source: Any) -> dict[str, dict[str, Any]]:
     """Per-release field overrides keyed by the version that appears in the catalog.
 
@@ -1775,6 +1801,15 @@ def load_github_mod(
                 reused["changelog"] = normalize_changelog(reused.get("changelog"), source)
                 if reused.get("source_url") and not reused.get("changelog_url"):
                     reused["changelog_url"] = reused["source_url"]
+                cached_version = str(reused.get("version", ""))
+                cached_override = release_overrides.get(cached_version) or {}
+                if cached_override:
+                    used_overrides.add(cached_version)
+                    if _apply_override_to_entry(reused, cached_override):
+                        _set_stage(warnings_out, notes_out, stage="cache")
+                        notes_out.append(
+                            f"{tag}: release_overrides re-applied to the cached entry"
+                        )
                 return reused, None, tag
 
         if manifest_mode == "tag_then_fallback" and idx > 0 and cached_rel is not None:
@@ -2012,9 +2047,15 @@ def load_github_mod(
                 continue
             if not previous_release.get("assets"):
                 continue
-            catalog_releases.append(dict(previous_release))
-            processed_refs.add(ref)
+            entry = dict(previous_release)
             version = previous_release.get("version")
+            if isinstance(version, str):
+                carried_override = release_overrides.get(version) or {}
+                if carried_override:
+                    used_overrides.add(version)
+                    _apply_override_to_entry(entry, carried_override)
+            catalog_releases.append(entry)
+            processed_refs.add(ref)
             if isinstance(version, str):
                 processed_versions.add(version)
             carried += 1
@@ -2349,6 +2390,10 @@ def _process_mod_icon(
         reason = (icon_res.errors or icon_res.warnings or ["rejected"])[0]
         reason = reason[len("Icon rejected:"):].strip() if reason.startswith("Icon rejected:") else reason
         report.icon_summary = f"rejected — {reason}"
+        # A rejected icon is omitted, not passed through: leaving the upstream URL
+        # here would publish the very file that failed the check.
+        mod.pop("icon_url", None)
+        mod.pop("icon_sha256", None)
         if severity("icon_structural", icon_strict) == "fail":
             report.errors.extend(icon_res.errors)
             report.status = "error"
