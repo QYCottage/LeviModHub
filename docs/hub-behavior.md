@@ -30,7 +30,7 @@ Then four sections, in this order:
 | --- | --- |
 | **Not published** | Mods that produced no catalog entry, one row each: `skipped` (`enabled: false`), `dropped` (could not be built), `failed` (blocked the build) |
 | **Excluded releases** | One row per release left out, linked to that release on GitHub, with the reason: no `levimod.json` at that tag, no supported file, or manifest/tag version mismatch |
-| **Icons processed** | Only mods whose icon was normalized or rejected; a plain reuse is not worth a row |
+| **Icons processed** | Only mods whose icon was normalized or rejected; a plain reuse is not worth a row. In `--check-only` nothing is re-encoded, so the heading reads **Icons checked** and each row says what a publish would serve, e.g. `png 256x256 (checked, would serve webp)` |
 | **Published** | Every mod that shipped, with its latest version and release count |
 
 **Other notes** follows when there is anything left that those sections do not
