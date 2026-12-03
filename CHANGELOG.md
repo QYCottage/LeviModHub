@@ -79,10 +79,10 @@ predate this release but were never given a version of their own:
 
 ### Changed
 
-- **`catalog.json` is minified.** No indentation and no trailing newline, which
-  is roughly a third of the bytes of the previous pretty-printed output.
-  `meta.json` reports the result as `size_bytes`. If you need to read it by hand,
-  `python -m json.tool` is one pipe away.
+- **`catalog.json` is minified.** No indentation and no trailing newline. On the
+  current data that is 53 KB instead of 70 KB for the same content, about a quarter
+  smaller. `meta.json` reports the result as `size_bytes`. If you need to read it by
+  hand, `python -m json.tool` is one pipe away.
 - `description` is capped at **1 000 characters** in the catalog. A longer value
   is trimmed and the build says so; it never drops the mod over it, in any mode
   including `--strict`. The full text stays in the manifest.
@@ -97,13 +97,9 @@ predate this release but were never given a version of their own:
   rather than rejected.
 - Icons accept AVIF, JPEG XL, static GIF, TIFF and BMP as input. They are decoded
   and re-encoded to WebP, so a format the reference client cannot draw still works
-  as a source. `preserve` has no effect on them and they are always WebP. PNG, WebP and JPEG are
-  accepted; JPEG XL and AVIF are not, because Android cannot decode them.
-- `assets[].sha256` is a bare 64-character lowercase hex digest. A `sha256:`
-  prefix from the GitHub API or a manifest is normalised away — a prefixed value
-  makes the launcher discard the asset rather than verify it.
-- `max_releases` has no upper bound. Values above 100 page through the Releases
-  API instead of being clamped to a single page.
+  as a source. `preserve` has no effect on them and they are always WebP.
+- `max_releases` has no upper bound. A value above 100 used to be rejected with an
+  error; it now pages through the Releases API instead.
 
 ### Fixed
 
