@@ -2340,7 +2340,15 @@ def _process_mod_icon(
 
     dims = f"{icon_res.width}x{icon_res.height}" if icon_res.width and icon_res.height else ""
     fmt = icon_res.detected_format or ""
-    report.icon_summary = f"{fmt} {dims}".strip() or "unreadable"
+    summary = f"{fmt} {dims}".strip() or "unreadable"
+    if not normalize_icons or icons_staging_dir is None:
+        # Nothing is re-encoded in this run, so the format shown is the upload's,
+        # not what a publish would serve. Say which, or the table reads as if PNG
+        # and JPEG were being published.
+        keeps_format = icon_normalize_mode == "preserve" and fmt in ("png", "jpeg", "webp")
+        target = fmt if keeps_format else "webp"
+        summary = f"{summary} (checked, would serve {target})"
+    report.icon_summary = summary
     report.notes.extend(icon_res.notes)
     report.warnings.extend(icon_res.warnings)
 
@@ -2790,6 +2798,7 @@ def render_markdown_summary(
     mode_label: str,
     fallback_note: Optional[str] = None,
     catalog_url: Optional[str] = None,
+    icons_normalized: bool = True,
 ) -> str:
     counts = {s: 0 for s in ("ok", "cached", "frozen", "skipped", "removed", "unavailable", "warn", "error")}
     for rep in reports:
@@ -2869,7 +2878,8 @@ def render_markdown_summary(
         if r.icon_summary and r.icon_summary not in ("-", "none") and "(reused)" not in r.icon_summary
     ]
     if icon_rows:
-        lines.extend(["", f"### Icons processed ({len(icon_rows)})", "",
+        heading = "Icons processed" if icons_normalized else "Icons checked"
+        lines.extend(["", f"### {heading} ({len(icon_rows)})", "",
                       "| Mod | Result |", "| --- | --- |"])
         by_id = {r.mod_id: r for r in reports}
         for mod_id, summary in sorted(icon_rows):
@@ -3199,6 +3209,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.check_only
                 else f"{_default_hub_pages_base()}/catalog.json"
             ),
+            icons_normalized=bool(getattr(args, "normalize_icons", False)),
         )
         print(summary_md)
 
