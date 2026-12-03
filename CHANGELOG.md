@@ -79,37 +79,35 @@ predate this release but were never given a version of their own:
 
 ### Changed
 
-- **`catalog.json` is minified.** No indentation and no trailing newline. On the
-  current data that is 53 KB instead of 70 KB for the same content, about a quarter
-  smaller. `meta.json` reports the result as `size_bytes`. If you need to read it by
-  hand, `python -m json.tool` is one pipe away.
-- `description` is capped at **1 000 characters** in the catalog. A longer value
-  is trimmed and the build says so; it never drops the mod over it, in any mode
-  including `--strict`. The full text stays in the manifest.
+- **`catalog.json` is minified.** No indentation and no trailing newline.
+  `meta.json` reports the result as `size_bytes`. If you need to read it by hand,
+  `python -m json.tool` is one pipe away.
+- `description` is capped at **1 000 characters** in the catalog. A longer value is
+  trimmed and the build reports it, in every mode including `--strict`. The full
+  text stays in the manifest.
 - `changelog` is a **500-character** preview per release. `changelog_url` carries
   the full notes and is set for every release that has a release page.
 - `icon_url` points at a hub-hosted file rather than the upstream one. Every icon
   is decoded to pixels and re-encoded, which drops all metadata — EXIF, ICC, XMP,
   PNG text chunks — so only the pixels reach the catalog. The file is named by its
   content hash, so mods sharing an icon share one file and one URL.
-- `icon_normalize: "preserve"` keeps the original format instead of converting to
-  WebP. It is still re-encoded from pixels, and an oversized source is resized
-  rather than rejected.
+- `icon_normalize: "preserve"` keeps the original format rather than converting to
+  WebP. It is still re-encoded from pixels, and an oversized source is resized to
+  fit.
 - Icons accept AVIF, JPEG XL, static GIF, TIFF and BMP as input. They are decoded
   and re-encoded to WebP, so a format the reference client cannot draw still works
-  as a source. `preserve` has no effect on them and they are always WebP.
-- `max_releases` has no upper bound. A value above 100 used to be rejected with an
-  error; it now pages through the Releases API instead.
+  as a source. `preserve` covers PNG, JPEG and WebP only; every other input is
+  served as WebP.
+- `max_releases` accepts any positive value. Above 100, the Releases API is paged.
 
 ### Fixed
 
-- A release whose download URL no longer resolves is pruned from `catalog.json`
-  instead of being offered as a broken link.
-- A release whose metadata came from a mutable branch manifest is no longer
-  cached after it ages out, so compatibility data cannot silently go stale.
-- An asset GitHub reports without a digest is hashed by the builder instead of
-  being published unverified, and a stored digest is discarded when the asset's
-  byte size changes under the same URL.
+- Releases whose download URL returns 404 are removed from `catalog.json`.
+- Only releases whose metadata came from their own tag are reused from the previous
+  catalog. An entry built from a branch manifest is read again once it ages out, so
+  compatibility data stays current.
+- The builder hashes an asset when GitHub reports no digest, and re-hashes it when
+  the asset's byte size changes under the same URL.
 - One failed release freezes that release only; the rest of the mod still
   publishes.
 
@@ -132,7 +130,7 @@ Not part of the format, but they change what a build reports.
   more than a week old.
 - Missing digests are backfilled newest-release-first under a per-build budget
   (`--hash-max-assets`, `--hash-max-bytes`), so a cold catalog fills in over
-  several runs instead of never.
+  several runs.
 - Releases already described by the previous catalog are carried forward
   untouched rather than re-fetched.
 
