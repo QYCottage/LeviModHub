@@ -18,7 +18,7 @@ Only `id` is required for every provider; each provider section below lists just
 | `minecraft_versions` | string[] | Conditional | Fallback/override Minecraft versions; required when `manifest_mode: "mod_json_only"`. |
 | `release_overrides` | object | No | Per-release overrides keyed by catalog version. See [Overriding a single release](#4-overriding-a-single-release). |
 | `shared_icon_ok` | boolean | No | Set `true` when multiple mods intentionally share author branding to suppress duplicate-icon warnings. |
-| `icon_normalize` | string | No | `"webp-lossless"` (default), `"webp-lossy"`, or `"preserve"` (keeps the original format instead of converting to WebP; still re-encoded from pixels, ≤1024 px and ≤1 MiB). |
+| `icon_normalize` | string | No | `"webp-lossless"` (default), `"webp-lossy"`, or `"preserve"` (keeps the original format for PNG/JPEG/WebP only; still re-encoded from pixels, ≤1024 px and ≤1 MiB). AVIF, JPEG XL, GIF, TIFF and BMP are always converted to WebP. |
 | `deprecated` | boolean | No | Marks the mod as deprecated in `catalog.json`. |
 | `deprecation_reason` | string | No | Short explanation (capped at `200` chars in `catalog.json`). |
 | `replaced_by` | string | No | Replacement mod `id` when migrating users. |

@@ -24,14 +24,29 @@ except ImportError:  # pragma: no cover - optional in stripped local envs
     Image = None
     ImageOps = None
 
+try:  # JPEG XL is a Pillow plugin rather than a built-in decoder.
+    import pillow_jxl  # noqa: F401
+except ImportError:  # pragma: no cover - optional
+    pillow_jxl = None
 
-# Matches Glide 5 / Android API 28+ icon support (static PNG, WebP, and JPEG only).
+
 class IconOutputTooLarge(ValueError):
     """The normalized encoding exceeded the output cap; a lossy encode may fit."""
 
 
+# What the catalog serves: formats the reference client decodes. Glide 5 on
+# minSdk 28 hands bytes to BitmapFactory with no extra decoder registered, and
+# BitmapFactory draws these three on every supported API level.
 SUPPORTED_ICON_FORMATS = ("png", "webp", "jpeg")
-LOCAL_ICON_EXTENSIONS = (".png", ".webp", ".jpg", ".jpeg")
+
+# What we accept as input. Everything here is decoded and re-encoded, so a format
+# the client cannot draw still works as a source. AVIF and JPEG XL are safe to
+# accept precisely because they never reach a client unchanged.
+ACCEPTED_INPUT_FORMATS = ("png", "webp", "jpeg", "avif", "jxl", "gif", "tiff", "bmp")
+
+LOCAL_ICON_EXTENSIONS = (
+    ".png", ".webp", ".jpg", ".jpeg", ".avif", ".jxl", ".gif", ".tif", ".tiff", ".bmp",
+)
 ICON_NORMALIZE_MODES = ("webp-lossless", "webp-lossy", "preserve")
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB input DoS guard
 DEFAULT_FETCH_LIMIT = DEFAULT_MAX_BYTES
@@ -86,6 +101,7 @@ class NormalizedIcon:
     height: int
     sha256: str
     dhash: str
+    note: str = ""
 
 
 class _HttpsOnlyRedirectHandler(HTTPRedirectHandler):
@@ -102,13 +118,25 @@ _HTTPS_OPENER = build_opener(_HttpsOnlyRedirectHandler)
 
 
 def detect_image_format(data: bytes) -> Optional[str]:
-    """Identify supported static icon format strictly from magic bytes."""
+    """Identify an accepted input format strictly from magic bytes."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
         return "jpeg"
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if data[:2] == b"BM":
+        return "bmp"
+    # ISO-BMFF: ....ftyp<brand>
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis", b"heic", b"heix"):
+        return "avif" if data[8:12] in (b"avif", b"avis") else "heic"
+    # JPEG XL: bare codestream, or the container's JXL signature box
+    if data.startswith(b"\xff\x0a") or (len(data) >= 12 and data[4:12] == b"JXL \r\n\x87\n"):
+        return "jxl"
     return None
 
 
@@ -303,6 +331,11 @@ def _validate_webp_structure(data: bytes, result: IconValidationResult) -> None:
 
 
 def _validate_container_structure(data: bytes, fmt: str, result: IconValidationResult) -> None:
+    """Deep chunk-level checks, where a parser exists.
+
+    The other accepted inputs are decoded by Pillow and re-encoded to WebP, so a
+    malformed container fails there; they get no chunk walker of their own.
+    """
     if fmt == "png":
         _validate_png_structure(data, result)
     elif fmt == "jpeg":
@@ -334,12 +367,14 @@ def _decode_with_pillow(
             with Image.open(io.BytesIO(data)) as img:
                 img.verify()
             with Image.open(io.BytesIO(data)) as img:
-                if ImageOps is not None:
-                    img = ImageOps.exif_transpose(img)
-                img.load()
+                # Checked before exif_transpose, which returns a fresh Image that
+                # has lost n_frames -- an animated GIF would otherwise pass.
                 if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
                     result.add_error("Animated icons are not supported")
                     return
+                if ImageOps is not None:
+                    img = ImageOps.exif_transpose(img)
+                img.load()
                 width, height = img.size
                 pil_format = (img.format or "").lower()
         except Image.DecompressionBombError as error:
@@ -409,6 +444,12 @@ def normalize_icon_bytes(
     if fmt is None:
         raise ValueError("Unsupported icon format")
 
+    note = ""
+    if mode == "preserve" and fmt not in SUPPORTED_ICON_FORMATS:
+        # Keeping the container would serve something the client cannot draw.
+        mode = "webp-lossless"
+        note = f"{fmt} input cannot be preserved; converted to WebP"
+
     with _PIL_LOCK:
         previous_limit = Image.MAX_IMAGE_PIXELS
         Image.MAX_IMAGE_PIXELS = DECODE_MAX_PIXELS
@@ -463,6 +504,7 @@ def normalize_icon_bytes(
         height=height,
         sha256=hashlib.sha256(encoded).hexdigest(),
         dhash=dhash,
+        note=note,
     )
 
 

@@ -81,11 +81,16 @@ class FakeHttpClient:
 
 
 class IconValidatorTests(unittest.TestCase):
-    def test_valid_png_jpeg_webp_and_rejects_avif_jxl_animated(self):
+    def test_every_accepted_input_format_is_valid_and_becomes_webp(self):
+        """Formats the client cannot draw are accepted as input, then re-encoded."""
         for fmt_name, pil_fmt, ext in [
             ("png", "PNG", ".png"),
             ("jpeg", "JPEG", ".jpg"),
             ("webp", "WEBP", ".webp"),
+            ("avif", "AVIF", ".avif"),
+            ("gif", "GIF", ".gif"),
+            ("tiff", "TIFF", ".tiff"),
+            ("bmp", "BMP", ".bmp"),
         ]:
             data = _make_pillow_bytes(pil_fmt, (64, 64))
             res = icon_validator.validate_icon_bytes(data, f"icon{ext}", expected_ext=ext)
@@ -93,15 +98,43 @@ class IconValidatorTests(unittest.TestCase):
             self.assertEqual(res.detected_format, fmt_name)
             self.assertEqual((res.width, res.height), (64, 64))
 
-        # AVIF, JXL, GIF must be rejected per Glide 5 matrix
-        avif_data = _make_pillow_bytes("AVIF", (64, 64))
-        self.assertFalse(icon_validator.validate_icon_bytes(avif_data, "icon.avif").ok)
+            norm = icon_validator.normalize_icon_bytes(data, mode="webp-lossless")
+            self.assertEqual(norm.ext, "webp", f"{fmt_name} should be served as WebP")
 
-        jxl_codestream = b"\xff\x0a" + b"\x00" * 32
-        self.assertFalse(icon_validator.validate_icon_bytes(jxl_codestream, "icon.jxl").ok)
+    def test_preserve_falls_back_to_webp_for_a_format_the_client_cannot_draw(self):
+        """Keeping the container is only possible for PNG, JPEG and WebP."""
+        avif = _make_pillow_bytes("AVIF", (64, 64))
+        norm = icon_validator.normalize_icon_bytes(avif, mode="preserve")
+        self.assertEqual(norm.ext, "webp")
+        self.assertIn("cannot be preserved", norm.note)
 
-        gif_data = _make_pillow_bytes("GIF", (64, 64))
-        self.assertFalse(icon_validator.validate_icon_bytes(gif_data, "icon.gif").ok)
+        png = _make_pillow_bytes("PNG", (64, 64))
+        kept = icon_validator.normalize_icon_bytes(png, mode="preserve")
+        self.assertEqual(kept.ext, "png")
+        self.assertEqual(kept.note, "")
+
+    def test_jpeg_xl_is_accepted_and_served_as_webp(self):
+        if "JXL" not in Image.OPEN:
+            self.skipTest("pillow-jxl-plugin not installed")
+        img = Image.new("RGB", (128, 128), (10, 120, 60))
+        buf = io.BytesIO()
+        img.save(buf, format="JXL")
+        data = buf.getvalue()
+
+        res = icon_validator.validate_icon_bytes(data, "icon.jxl")
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(res.detected_format, "jxl")
+
+        norm = icon_validator.normalize_icon_bytes(data, mode="webp-lossless")
+        self.assertEqual(norm.ext, "webp")
+
+    def test_animated_gif_is_still_rejected(self):
+        frames = [Image.new("RGB", (64, 64), (i * 40, 0, 0)) for i in range(3)]
+        buf = io.BytesIO()
+        frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+        res = icon_validator.validate_icon_bytes(buf.getvalue(), "icon.gif")
+        self.assertFalse(res.ok)
+        self.assertTrue(any("Animated" in e for e in res.errors))
 
         # Animated PNG (acTL chunk) rejected
         png_bytes = _make_pillow_bytes("PNG", (64, 64))

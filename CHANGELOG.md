@@ -94,7 +94,10 @@ predate this release but were never given a version of their own:
   content hash, so mods sharing an icon share one file and one URL.
 - `icon_normalize: "preserve"` keeps the original format instead of converting to
   WebP. It is still re-encoded from pixels, and an oversized source is resized
-  rather than rejected. PNG, WebP and JPEG are
+  rather than rejected.
+- Icons accept AVIF, JPEG XL, static GIF, TIFF and BMP as input. They are decoded
+  and re-encoded to WebP, so a format the reference client cannot draw still works
+  as a source. `preserve` has no effect on them and they are always WebP. PNG, WebP and JPEG are
   accepted; JPEG XL and AVIF are not, because Android cannot decode them.
 - `assets[].sha256` is a bare 64-character lowercase hex digest. A `sha256:`
   prefix from the GitHub API or a manifest is normalised away — a prefixed value

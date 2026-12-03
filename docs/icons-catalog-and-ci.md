@@ -4,25 +4,28 @@ What an icon may be, what the published catalog and its companion files look lik
 
 ## 1. Icon pipeline & normalization
 
-Icons are accepted only in the formats the reference client can actually draw.
-That limit comes from **the client's decode stack, not from Android**: the
-reference launcher reads icons through [Glide 5](https://github.com/bumptech/glide)
-on `minSdkVersion 28`, and Glide hands the bytes to `BitmapFactory` unless a
-decoder is registered for the format. No decoder is registered for AVIF or JPEG XL.
+Two format lists matter, and they are not the same one.
 
-So the constraint is Glide's, and it is version-specific:
+**What the catalog serves** is limited by the reference client's decode stack, not
+by Android. The launcher reads icons through [Glide 5](https://github.com/bumptech/glide)
+on `minSdkVersion 28`; Glide hands the bytes to `BitmapFactory` and registers no
+extra decoder. That draws PNG, WebP and JPEG on every supported API level and
+nothing else — AVIF needs API 31 even with a decoder, JPEG XL has none at all.
 
-| Format | Why it is or is not accepted |
-| --- | --- |
-| **PNG, WebP, JPEG** | Decoded by `BitmapFactory` on every API level the launcher supports |
-| AVIF | `BitmapFactory` only from API 31, and Glide 5 registers no AVIF decoder — a client on API 28–30 cannot draw it at all |
-| JPEG XL | No `BitmapFactory` support on any release |
+**What we accept as input** is wider, because every icon is re-encoded before it
+is served. A format the client cannot draw still works as a source:
 
-A launcher that registers an AVIF decoder could accept AVIF; the hub serves WebP
-regardless, so it never has to.
+| Input | Served as | Notes |
+| --- | --- | --- |
+| PNG, JPEG, WebP | WebP, or the original format under `preserve` | Decoded by the client as-is |
+| AVIF, JPEG XL | WebP only | Decoded here, never shipped — `preserve` does not apply |
+| GIF (static), TIFF, BMP | WebP only | Decoded here, never shipped — `preserve` does not apply |
 
-- **Allowed input formats**: **static PNG, WebP, and JPEG** (local `mods/<id>/icon.<ext>`, `icon_url`, or `info.icon`).
-- **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, animated GIF/WebP).
+`preserve` keeps the container only for PNG, JPEG and WebP. Ask for it on an AVIF
+and the icon is converted to WebP anyway, with a note saying so: keeping the
+container would serve something no client can draw.
+
+- **Structural rejections**: undecodable files, SVG/HTML, embedded executables/archives, CRC/container polyglots, decompression bombs, and animation (`acTL`, `ANIM`/`ANMF`, multi-frame GIF, animated AVIF).
 - **Cosmetic handling (never rejected)**: oversized input bytes (up to `8 MiB` DoS guard), dimensions above the target, non-square aspect ratio, JPEG without alpha, and extension/format mismatches are logged as advisory `NOTE`s and normalized cleanly.
 
 ### Every icon is re-encoded
@@ -35,7 +38,7 @@ metadata; the metadata simply does not reach the catalog.
 
 - `"webp-lossless"` *(default)*: resizes to `≤ 512×512`, saves lossless WebP (`lossless=True, method=6`), and checks the `≤ 256 KiB` output cap. If lossless will not fit — a photographic icon can exceed it at 512 px — the same pixels are saved as lossy WebP instead of falling back to the untouched original.
 - `"webp-lossy"`: saves lossy WebP (`quality=90, method=6`) under `≤ 256 KiB`.
-- `"preserve"`: keeps the **original format** rather than converting to WebP — PNG stays PNG, JPEG stays JPEG, WebP stays WebP. It is still re-encoded from pixels, so metadata is dropped and the result is bounded at `≤ 1024×1024` and `≤ 1 MiB`. Use it for pixel art that a WebP round-trip would soften.
+- `"preserve"`: keeps the **original format** rather than converting to WebP — PNG stays PNG, JPEG stays JPEG, WebP stays WebP. It is still re-encoded from pixels, so metadata is dropped and the result is bounded at `≤ 1024×1024` and `≤ 1 MiB`. Use it for pixel art that a WebP round-trip would soften. It has no effect on AVIF, JPEG XL, GIF, TIFF or BMP.
 
 - **Security & hygiene**: duplicate exact `SHA-256` / 64-bit `dHash` icons warn unless `"shared_icon_ok": true`, and a shared icon is stored once. Icons stage in `.icons-staging` and swap atomically after `catalog.json` writes.
 

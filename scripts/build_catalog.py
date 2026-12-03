@@ -2364,6 +2364,8 @@ def _process_mod_icon(
             )
             if fallback_note:
                 report.notes.append(fallback_note)
+            if getattr(norm, "note", ""):
+                report.notes.append(norm.note)
             icons_staging_dir.mkdir(parents=True, exist_ok=True)
             # Named by content, so two mods with the same icon share one file and
             # one URL instead of the same bytes being stored and served twice.
