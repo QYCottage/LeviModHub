@@ -2336,6 +2336,23 @@ def _normalize_icon_with_fallback(
     return norm, hit, (getattr(norm, "note", "") or None)
 
 
+DEFAULT_ICON_PATH = ROOT / "assets" / "default-mod-icon.webp"
+
+
+def _default_icon() -> Optional[tuple[bytes, str]]:
+    """The placeholder served when a mod's own icon cannot be used.
+
+    Read as bytes and never re-encoded: it is already 512x512 lossless WebP, and
+    running it back through the encoder would rebuild identical pixels for a
+    different hash. Returns (bytes, sha256) or None when the file is missing.
+    """
+    try:
+        data = DEFAULT_ICON_PATH.read_bytes()
+    except OSError:
+        return None
+    return data, hashlib.sha256(data).hexdigest()
+
+
 def _process_mod_icon(
     mod: dict[str, Any],
     source: Path,
@@ -2390,10 +2407,11 @@ def _process_mod_icon(
         reason = (icon_res.errors or icon_res.warnings or ["rejected"])[0]
         reason = reason[len("Icon rejected:"):].strip() if reason.startswith("Icon rejected:") else reason
         report.icon_summary = f"rejected — {reason}"
-        # A rejected icon is omitted, not passed through: leaving the upstream URL
-        # here would publish the very file that failed the check.
+        # A rejected icon is never passed through: leaving the upstream URL here
+        # would publish the very file that failed the check.
         mod.pop("icon_url", None)
         mod.pop("icon_sha256", None)
+        kept_previous = False
         if getattr(icon_res, "transient", False) and isinstance(previous_mod, dict):
             # A timeout or a 5xx is not a verdict on the icon. Keep the file the
             # hub already serves rather than dropping a good icon over a blip.
@@ -2406,6 +2424,28 @@ def _process_mod_icon(
                 report.warnings.append(
                     "Icon fetch failed for a reason that may not repeat; kept the previous icon"
                 )
+                kept_previous = True
+        if not kept_previous:
+            # Ship the placeholder rather than a mod with no icon at all. Every
+            # rejected mod points at the same file, so the catalog gains one
+            # image, not one per mod.
+            placeholder = _default_icon()
+            if placeholder is None:
+                report.warnings.append(
+                    "No icon, and assets/default-mod-icon.webp is missing; the mod ships without one"
+                )
+            elif icons_staging_dir is not None:
+                data, digest = placeholder
+                icons_staging_dir.mkdir(parents=True, exist_ok=True)
+                placeholder_path = icons_staging_dir / f"{digest[:16]}.webp"
+                if not placeholder_path.exists():
+                    placeholder_path.write_bytes(data)
+                mod["icon_url"] = f"{hub_pages_base}/icons/{placeholder_path.name}"
+                mod["icon_sha256"] = digest
+                report.icon_summary = f"rejected — {reason} (using the default icon)"
+                report.notes.append("Icon rejected; the catalog serves the default icon for this mod")
+            else:
+                report.icon_summary = f"rejected — {reason} (would use the default icon)"
         if severity("icon_structural", icon_strict) == "fail":
             report.errors.extend(icon_res.errors)
             report.status = "error"

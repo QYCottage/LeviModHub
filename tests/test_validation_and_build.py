@@ -1041,6 +1041,47 @@ class CatalogBuilderTests(unittest.TestCase):
                 "an override that did apply must not be reported as unmatched",
             )
 
+    def test_rejected_icon_falls_back_to_the_shipped_default(self):
+        """A rejected icon is replaced by the placeholder, and shared by every mod."""
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_dir = Path(tmp) / "bad"
+            mod_dir.mkdir()
+            (mod_dir / "icon.png").write_bytes(
+                b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+            )
+            staging = Path(tmp) / "icons"
+            mod = {"id": "bad", "icon_url": "https://example.com/icon.png"}
+            report = build_catalog.ModReport("bad", mod_dir / "mod.json")
+            build_catalog._process_mod_icon(
+                mod, mod_dir / "mod.json", report,
+                strict=False, validate_icons=True, normalize_icons=False,
+                icon_normalize_mode="webp-lossless", icons_staging_dir=staging,
+                hub_pages_base="https://me.github.io/LeviModHub",
+                previous_mod=None, icon_cache=None, require_pillow=False,
+            )
+            self.assertIn("default icon", report.icon_summary)
+            self.assertNotIn("example.com", mod.get("icon_url", ""))
+            self.assertTrue(mod["icon_url"].startswith("https://me.github.io/LeviModHub/icons/"))
+
+            data, digest = build_catalog._default_icon()
+            self.assertEqual(mod["icon_sha256"], digest)
+            self.assertEqual(mod["icon_url"].rsplit("/", 1)[-1], f"{digest[:16]}.webp")
+            self.assertEqual((staging / f"{digest[:16]}.webp").read_bytes(), data)
+
+            # A second rejected mod points at the same file, so the catalog gains
+            # one image rather than one per mod.
+            other = {"id": "worse", "icon_url": "https://example.com/other.png"}
+            other_report = build_catalog.ModReport("worse", mod_dir / "mod.json")
+            build_catalog._process_mod_icon(
+                other, mod_dir / "mod.json", other_report,
+                strict=False, validate_icons=True, normalize_icons=False,
+                icon_normalize_mode="webp-lossless", icons_staging_dir=staging,
+                hub_pages_base="https://me.github.io/LeviModHub",
+                previous_mod=None, icon_cache=None, require_pillow=False,
+            )
+            self.assertEqual(other["icon_url"], mod["icon_url"])
+            self.assertEqual(len(list(staging.iterdir())), 1)
+
     def test_rejected_icon_is_omitted_not_passed_through(self):
         """A rejected icon must not leave the author's URL in the catalog."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1070,8 +1111,13 @@ class CatalogBuilderTests(unittest.TestCase):
             )
             self.assertIn("rejected", report.icon_summary)
             self.assertNotIn(
-                "icon_url", mod, "a rejected icon was passed through to the catalog"
+                "example.com",
+                mod.get("icon_url", ""),
+                "a rejected icon was passed through to the catalog",
             )
+            # check-only cannot write icons, so it reports what a publish would do
+            self.assertIn("would use the default icon", report.icon_summary)
+            self.assertNotIn("icon_url", mod)
 
     def test_release_transitions_from_fallback_to_tag_manifest(self):
         """Once a tag manifest appears, the release stops relying on the branch copy."""

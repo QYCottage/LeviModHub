@@ -8,6 +8,7 @@ on:
       - "mods/**"
       - "schemas/**"
       - "scripts/**"
+      - "assets/**"
       - ".github/workflows/catalog.yml"
   schedule:
     - cron: "0 0 * * *"

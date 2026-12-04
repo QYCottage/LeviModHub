@@ -54,6 +54,7 @@ Sidecar artifacts in `dist/`, all minified unless `--pretty` is passed:
 - `meta.json` — `mod_count`, `sha256` (semantic `mods` digest), `changed`, `size_bytes`. It is the file a client polls, so it stays small.
 - `verified.json` — URL verification timestamps for the link sweep, pruned to URLs the catalog still references.
 - `icons/<sha256-prefix>.<ext>` — hub-hosted normalized (or preserved) icons, named by content. Two mods with the same icon share one file and one `icon_url` instead of the bytes being stored and served twice.
+- `assets/default-mod-icon.webp` (in the repository, not in `dist/`) — a 512x512 lossless WebP served for any mod whose own icon was rejected, so a bad icon costs the mod its branding but not its place in the list. It is copied to `dist/icons/` under its content hash and never re-encoded.
 
 ## 3. Workflows & local checks
 

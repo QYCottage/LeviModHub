@@ -7,6 +7,7 @@ on:
       - "schemas/**"
       - "scripts/**"
       - "tests/**"
+      - "assets/**"
       - ".github/workflows/pr-check.yml"
       - ".github/workflows/catalog.yml"
 
