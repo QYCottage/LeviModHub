@@ -1,12 +1,17 @@
 name: Publish catalog
 
 on:
-  pull_request:
   push:
     branches:
       - main
+    paths:
+      - "mods/**"
+      - "schemas/**"
+      - "scripts/**"
+      - "assets/**"
+      - ".github/workflows/catalog.yml"
   schedule:
-    - cron: "17 * * * *"
+    - cron: "0 0 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,25 +24,50 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.build_meta.outputs.should_deploy }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: python scripts/build_catalog.py
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - name: Install build dependencies
+        run: python -m pip install --quiet -r scripts/requirements.txt
+      - name: Build minified catalog
+        id: build_catalog
+        run: |
+          OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          DEFAULT_PAGES_BASE="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+          export HUB_PAGES_BASE="${HUB_PAGES_BASE:-$DEFAULT_PAGES_BASE}"
+          export CATALOG_FALLBACK_URL="${CATALOG_FALLBACK_URL:-${DEFAULT_PAGES_BASE}/catalog.json}"
+          export HUB_RAW_BASE="${HUB_RAW_BASE:-https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main}"
+          python scripts/build_catalog.py --keep-going --normalize-icons --sweep-links --require-pillow --github-annotations
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          CATALOG_FALLBACK_URL: https://qycottage.github.io/LeviModHub/catalog.json
-          HUB_RAW_BASE: https://raw.githubusercontent.com/QYCottage/LeviModHub/main
-      - if: github.event_name != 'pull_request'
+          CATALOG_FALLBACK_URL: ${{ vars.CATALOG_FALLBACK_URL }}
+          HUB_RAW_BASE: ${{ vars.HUB_RAW_BASE }}
+          HUB_PAGES_BASE: ${{ vars.HUB_PAGES_BASE }}
+      - name: Check whether catalog changed
+        id: build_meta
+        run: |
+          CHANGED=$(python -c "import json; print(str(json.load(open('dist/meta.json'))['changed']).lower())")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$CHANGED" = "true" ]; then
+            echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.build_meta.outputs.should_deploy == 'true'
         uses: actions/configure-pages@v6
-      - if: github.event_name != 'pull_request'
+      - if: steps.build_meta.outputs.should_deploy == 'true'
         uses: actions/upload-pages-artifact@v5
         with:
           path: dist
 
   deploy:
-    if: github.event_name != 'pull_request'
+    if: needs.build.outputs.should_deploy == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:

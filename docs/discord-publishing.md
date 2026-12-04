@@ -1,5 +1,7 @@
 # Discord publishing
 
+A release posted in a mod's own forum thread can publish a version without touching this repository. This page covers who is allowed to do that, the message format, and what the hub does with attachments.
+
 The LeviMod Discord Bot reads the configured forum while its host PC is online. Pins are optional. The published catalog and mirrored downloads remain online when that PC is off.
 
 ## Authorization and IDs
@@ -42,19 +44,20 @@ For a download page, use `Download: https://example.com/camera` and optionally `
 
 The bot fetches actual Discord attachments with refreshed signed URLs and mirrors them to GitHub Releases before changing the catalog. A copied Discord CDN URL from another message is rejected. Keep offline messages and their files until collected.
 
-## Launcher fields
+## What reaches the catalog
 
-The existing catalog schema remains version 2. New fields are additive:
+Discord publishing fills the same catalog fields as any other provider — see
+[Icons, catalog output & CI](icons-catalog-and-ci.md#2-catalogjson--generated-artifacts-dist)
+for the full list. Three are specific to this path:
 
-- `mods[].summary`: a short card preview; derived from Description for older registrations.
-- `mods[].description`: the full explanation.
-- `mods[].releases[].changelog`: release-specific notes.
-- `mods[].releases[].source_url`: an optional release or Discord-post link.
-- `mods[].legacy_names`: prior published names retained for migration of older launcher installations. New installations use a recorded catalog ID, so changing a display name does not change the installed identity.
-
-URL registrations may include `metadata_urls`, newest first, containing up to `max_releases` immutable metadata snapshots. `metadata_url` identifies the current mod details. The builder reads this history and combines it with previously published releases without duplicating versions, so rapid releases do not depend on deployment timing. Historical metadata failures are logged while the current valid release remains publishable.
-
-GitHub manifests use `info.summary`, `info.description` and top-level `changelog`. If a GitHub manifest omits Changelog, its GitHub release notes are used. Static registrations may include Summary and a Changelog on each release. Existing descriptions and download behavior remain compatible with older launchers.
+- `releases[].source_url` — the forum post the release came from.
+- `releases[].changelog` — a 500-character preview of the post body, with
+  `changelog_url` pointing at the post.
+- `metadata_urls` — optional immutable snapshots, newest first, up to
+  `max_releases`. The builder merges this history with previously published
+  releases without duplicating versions, so rapid releases do not depend on
+  deployment timing. A snapshot that fails to load is logged while the current
+  release stays publishable.
 
 ## Offline recovery
 

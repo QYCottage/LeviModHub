@@ -1,0 +1,77 @@
+name: PR validation
+
+on:
+  pull_request:
+    paths:
+      - "mods/**"
+      - "schemas/**"
+      - "scripts/**"
+      - "tests/**"
+      - "assets/**"
+      - ".github/workflows/pr-check.yml"
+      - ".github/workflows/catalog.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: scripts/requirements.txt
+      - name: Install validation dependencies
+        run: python -m pip install --quiet -r scripts/requirements.txt
+      - name: Run offline schema validation across all mods
+        run: python scripts/schema_validator.py --require-jsonschema
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Smoke-build one mod per provider
+        run: |
+          export HUB_RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main"
+          python scripts/build_catalog.py \
+            --check-only \
+            --strict \
+            --no-fallback \
+            --mods waila,levimap,moreinfo \
+            --validate-icons \
+            --require-pillow \
+            --github-annotations
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Detect changed mods in PR
+        id: changed
+        run: |
+          CHANGED_MODS=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- mods/ | cut -d/ -f2 | sort -u | tr '\n' ' ')
+          echo "mods=$CHANGED_MODS" >> "$GITHUB_OUTPUT"
+          if [ -n "${CHANGED_MODS// /}" ]; then
+            echo "has_changed_mods=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changed_mods=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate added and updated mods strictly
+        if: steps.changed.outputs.has_changed_mods == 'true'
+        run: |
+          export HUB_RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main"
+          python scripts/build_catalog.py \
+            --check-only \
+            --strict \
+            --no-fallback \
+            --changed-base "origin/${{ github.base_ref }}" \
+            --only-changed-mods \
+            --validate-icons \
+            --require-pillow \
+            --github-annotations
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

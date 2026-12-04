@@ -6,5 +6,15 @@
   "bootstrap_ref": "main",
   "include_prereleases": false,
   "max_releases": 20,
-  "enabled": true
+  "enabled": true,
+  "release_overrides": {
+    "1.1.1": {
+      "minecraft_versions": [
+        "1.26.X.X"
+      ],
+      "assets": [
+        "libEnchantUnbound.so"
+      ]
+    }
+  }
 }

@@ -3,5 +3,6 @@
   "provider": "url",
   "metadata_url": "https://raw.githubusercontent.com/QYCottage/BetterResourcePackManager-Release/main/levimod.json",
   "max_releases": 20,
-  "enabled": true
+  "enabled": true,
+  "shared_icon_ok": true
 }
